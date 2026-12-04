@@ -30,7 +30,8 @@ except ImportError:
 SERVER = os.environ.get("IRC_SERVER", "irc.hybridirc.com")
 PORT = int(os.environ.get("IRC_PORT", "6697"))          # SSL port
 CHANNELS = ["#ChatWithWorld", "#Games", "#CWWHelp", "#global"]
-YT_CHANNEL = os.environ.get("YT_CHANNEL", "#ChatWithWorld")
+YT_CHANNELS = ["#Games", "#ChatWithWorld", "#global", "#NetCafe"]   # where the YouTube bot lives
+YT_NICKSERV_PASS = os.environ.get("YT_NICKSERV_PASS", "heyhey123").strip()
 DEFAULT_ADMIN = "Antonio"
 
 # Optional NickServ password. This deployment runs UNREGISTERED bots, so
@@ -59,7 +60,7 @@ FAIRY_STAR = "🌟"                      # the official reward emoji
 ADMIN_NICKS = {"antonio", "starboy", "sasha", "juggu", "antoniox"}
 
 # Line ChiefOper sends as a NOTICE to users who join #ChatWithWorld, #Games and #global
-WEB_CLIENT_MSG = ("Visit https://worldofantonio.netlify.app and try out our web-based IRC client"
+WEB_CLIENT_MSG = ("Visit https://worldofantonio.vercel.app and try out our web-based IRC client"
                   "—connect, chat, and experience IRC right from your browser!")
 WEB_CLIENT_CHANNELS = ("#chatwithworld", "#games", "#global")
 
@@ -108,6 +109,7 @@ class IRCBot:
         self.irc = None
         self._registered = False
         self._cap_ended = False
+        self.nickserv_pass = NICKSERV_PASS   # a bot can override this with its own password
 
     # ---------------- low level I/O ----------------
     def send(self, msg):
@@ -115,7 +117,7 @@ class IRCBot:
             return
         try:
             self.irc.sendall((msg + "\r\n").encode("utf-8", errors="replace"))
-            print(f"[{self.nickname}] >>> {msg}")
+            print(f"[{self.nickname}] >>> {re.sub(r'(IDENTIFY )\S+', r'\1********', msg)}")
         except Exception as e:
             print(f"[{self.nickname}] Send error: {e}")
             self.running = False
@@ -231,8 +233,8 @@ class IRCBot:
             # Optional NickServ auth - only fires if a password is configured.
             # This deployment is unregistered, so NICKSERV_PASS stays empty
             # and this whole block is skipped.
-            if NICKSERV_PASS:
-                self.send(f"PRIVMSG NickServ :IDENTIFY {NICKSERV_PASS}")
+            if self.nickserv_pass:
+                self.send(f"PRIVMSG NickServ :IDENTIFY {self.nickserv_pass}")
                 time.sleep(1)
             for chan in self.channels:
                 self.send(f"JOIN {chan}")
@@ -1293,7 +1295,7 @@ class ChiefOper(IRCBot):
 
                 threading.Thread(target=run_scramble, daemon=True).start()
 
-        elif cmd == "!firetext":
+        elif cmd == "!fire":
             if text_arg:
                 for line in TextLab.fire(text_arg):
                     self.privmsg(target, line)
@@ -1337,7 +1339,7 @@ class ChiefOper(IRCBot):
                 "!wave <text> | !gradient <text> | !rainbow2 <text>",
                 "!type <text> | !loading <text> | !bar <pct> [\"label\"]",
                 "!matrix <text> | !explode <text> | !implode <text> | !scramble <text>",
-                "!firetext <text> | !neon <text> | !terminal <text>",
+                "!fire <text> | !neon <text> | !terminal <text>",
                 f"!transform <style> <text> - styles: {', '.join(TextLab.TRANSFORM_STYLES)}",
                 "(admin) !animson / !animsoff - toggle animated multi-message effects",
             ]
@@ -1516,11 +1518,12 @@ class MrLogger(IRCBot):
 class YoutubeSearch(IRCBot):
     def __init__(self):
         super().__init__(
-            "YoutubeSearch",
-            f"YouTube search bot (Operator: {DEFAULT_ADMIN})",
-            channels=[YT_CHANNEL] + ([] if YT_CHANNEL.lower() == "#global" else ["#global"]),
-            send_delay=0,  # this channel is ours - no artificial reply delay needed
+            "[Youtube]",
+            "Youtube",
+            channels=list(YT_CHANNELS),
+            send_delay=0.3,  # the answer is two lines: small gap keeps the server happy
         )
+        self.nickserv_pass = YT_NICKSERV_PASS
         self.last_search = 0.0
         self.search_lock = threading.Lock()
 
@@ -1638,26 +1641,10 @@ class YoutubeSearch(IRCBot):
             title, url = result
             if len(title) > 180:
                 title = title[:177] + "..."
-            self.privmsg(target, f"{title} — {url}")
+            self.privmsg(target, f"\x02:youtube: YOUTUBE | {title} —\x02")
+            self.privmsg(target, f"\x02{url} \x02")   # space before the closing bold keeps the link clickable
 
         threading.Thread(target=do_search, daemon=True).start()
-
-
-# ============================================================
-# BOT 4: YOUTUBEFORNETCAFE
-# ============================================================
-class YoutubeForNetCafe(YoutubeSearch):
-    def __init__(self):
-        # Initialize directly with IRCBot but inherit all logic from YoutubeSearch
-        IRCBot.__init__(
-            self,
-            "YoutubeForNetCafe",
-            "YoutubeForNetCafe",
-            channels=["#NetCafe"],
-            send_delay=0
-        )
-        self.last_search = 0.0
-        self.search_lock = threading.Lock()
 
 
 # ============================================================
@@ -2150,7 +2137,7 @@ _bots_lock = threading.Lock()
 
 def start_bots():
     """
-    Starts all six IRC bots as background daemon threads, staggering
+    Starts all five IRC bots as background daemon threads, staggering
     their connections so they don't hit the server all at once.
     Idempotent - calling this more than once in the same process is a no-op.
     """
@@ -2176,13 +2163,6 @@ def start_bots():
             threading.Thread(target=yt_bot.run_forever, daemon=True).start()
 
         threading.Thread(target=start_yt, daemon=True).start()
-
-        def start_netcafe():
-            time.sleep(15)
-            cafe_bot = YoutubeForNetCafe()
-            threading.Thread(target=cafe_bot.run_forever, daemon=True).start()
-
-        threading.Thread(target=start_netcafe, daemon=True).start()
 
         def start_fairy():
             time.sleep(20)
