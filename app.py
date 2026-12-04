@@ -1641,7 +1641,7 @@ class YoutubeSearch(IRCBot):
             title, url = result
             if len(title) > 180:
                 title = title[:177] + "..."
-            self.privmsg(target, f"\x02:youtube: YOUTUBE | {title} —\x02")
+            self.privmsg(target, f"\x02:youtube: YOUTUBE | {title} \x02")
             self.privmsg(target, f"\x02{url} \x02")   # space before the closing bold keeps the link clickable
 
         threading.Thread(target=do_search, daemon=True).start()
