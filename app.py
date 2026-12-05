@@ -2442,11 +2442,11 @@ class Zugzwang(IRCBot):
 
     def _announce_earn(self, nick, amount):
         amount_text = f"{amount:,}"
-        self._say(
-            ZUG_CHANNEL,
+        msg = (
             f"{self._bold(nick)} earns 💲{fx(amount_text, RED, True)}💸! Use {fx('!shop', PINK)} or "
-            f"{fx('!shop list', PINK)} to view available items and make a purchase.",
+            f"{fx('!shop list', PINK)} to view available items and make a purchase."
         )
+        self.send(f"NOTICE {nick} :{msg}")
 
     # ---------------- background work ----------------
     def start_background(self):
