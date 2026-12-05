@@ -2370,7 +2370,7 @@ def zug_shop_lines():
     def row(num):
         item = ZUG_ITEMS[num]
         price = f"{item['price']:,}"
-        return f"{num}.{item['emoji']} {fx(item['name'], None, True)} 💲 {fx(price, GREEN, True)}"
+        return f"{num}.{item['emoji']} {fx(item['name'], None, True)} 💲 {fx(price, RED, True)}"
 
     lines = [fx("╭─── [OUR SHOP]  ───╮", PINK, True)]
     lines += [row(n) for n in (1, 2, 3, 4, 5)]
@@ -2444,7 +2444,7 @@ class Zugzwang(IRCBot):
         amount_text = f"{amount:,}"
         self._say(
             ZUG_CHANNEL,
-            f"{self._bold(nick)} earns 💲{fx(amount_text, GREEN, True)}💸! Use {fx('!shop', PINK)} or "
+            f"{self._bold(nick)} earns 💲{fx(amount_text, RED, True)}💸! Use {fx('!shop', PINK)} or "
             f"{fx('!shop list', PINK)} to view available items and make a purchase.",
         )
 
@@ -2717,13 +2717,13 @@ class Zugzwang(IRCBot):
             if status == "owned":
                 self._say(reply_to, fx(f"ℹ️ {buyer} already owns {label}.", BLUE, True))
             else:
-                self._say(reply_to, fx(f"🎁 {sender} gave {label} to {buyer}!", GREEN, True))
+                self._say(reply_to, fx(f"🎁 {sender} gave {label} to {buyer}!", RED, True))
             return
 
         status, balance = zugzwang_store.buy(sender, item["key"], item["price"])
         balance_text = f"{balance:,}"
         if status == "ok":
-            self._say(reply_to, fx(f"🎉 {sender} bought {label} for 💲{price_text}! 💰 Balance: 💲{balance_text}", GREEN, True))
+            self._say(reply_to, fx(f"🎉 {sender} bought {label} for 💲{price_text}! 💰 Balance: 💲{balance_text}", RED, True))
             if item["key"] == "greet":
                 self._say(reply_to, f"✨ Set your greeting with {fx('!setgreet <text>', PINK)}")
         elif status == "owned":
@@ -2771,7 +2771,7 @@ class Zugzwang(IRCBot):
         entries = []
         for row in rows:
             amount_text = f"{row['balance']:,}"
-            entries.append(f"{self._bold(row['nick'])}-💲{fx(amount_text, GREEN, True)}💸")
+            entries.append(f"{self._bold(row['nick'])}-💲{fx(amount_text, RED, True)}💸")
         line = ""
         for entry in entries:
             piece = entry if not line else f" | {entry}"
@@ -2789,7 +2789,7 @@ class Zugzwang(IRCBot):
         balance = user["balance"] if user else 0
         owned = zugzwang_store.owned_items(sender)
         amount_text = f"{balance:,}"
-        line = f"💰 {self._bold(sender)} has 💲{fx(amount_text, GREEN, True)}💸"
+        line = f"💰 {self._bold(sender)} has 💲{fx(amount_text, RED, True)}💸"
         if owned:
             names = ", ".join(f"{i['emoji']} {i['name']}" for i in ZUG_ITEMS.values() if i["key"] in owned)
             line += f" | Owns: {names}"
