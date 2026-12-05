@@ -2820,7 +2820,7 @@ class Zugzwang(IRCBot):
             return
         balance = zugzwang_store.add_balance(target_nick, amount)
         amount_text, balance_text = f"{amount:,}", f"{balance:,}"
-        self._say(reply_to, fx(f"💸 {sender} granted 💲{amount_text} to {target_nick}! New balance: 💲{balance_text}", GREEN, True))
+        self._say(reply_to, fx(f"💸 {sender} granted 💲{amount_text} to {target_nick}! New balance: 💲{balance_text}", RED, True))
 
     def _cmd_superadmin(self, sender):
         if sender.lower() != "starboy":
