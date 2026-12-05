@@ -1510,6 +1510,7 @@ class MrLogger(IRCBot):
             data.setdefault("logs", {})
             data.setdefault("mailbox", {})
             data.setdefault("joins", {})   # {channel: {nick_lower: [nick, last_seen_epoch]}}
+            data.setdefault("chanlogs", {})  # {channel: {nick_lower: {"time", "phrase", "channel"}}} for per-channel !seen
             return data
 
     def _note_presence(self, channel, nick):
@@ -1612,11 +1613,13 @@ class MrLogger(IRCBot):
                 self.check_mailbox(sender_nick, target if target.startswith("#") else CHANNELS[0])
 
             if target.startswith("#"):
-                self.data["logs"][sender_nick.lower()] = {
+                entry = {
                     "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                     "phrase": message,
                     "channel": target,
                 }
+                self.data["logs"][sender_nick.lower()] = entry
+                self.data["chanlogs"].setdefault(target.lower(), {})[sender_nick.lower()] = dict(entry)
                 self.save_data()
 
             if cmd_message.startswith("!seen "):
@@ -1624,8 +1627,13 @@ class MrLogger(IRCBot):
                 if len(args) > 1:
                     query = args[1].lower()
                     reply_to = target if target.startswith("#") else sender_nick
-                    if query in self.data["logs"]:
-                        d = self.data["logs"][query]
+                    in_netcafe = target.lower() == "#netcafe"
+                    if in_netcafe:
+                        # #NetCafe stays separate: only what was said in #NetCafe is shown there
+                        d = self.data["chanlogs"].get("#netcafe", {}).get(query)
+                    else:
+                        d = self.data["logs"].get(query)
+                    if d:
                         logged_time = datetime.strptime(d['time'], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
                         diff = (datetime.now(timezone.utc) - logged_time).total_seconds()
                         where = f" in {d['channel']}" if d.get("channel") else ""
@@ -1634,6 +1642,8 @@ class MrLogger(IRCBot):
                             f"I last saw {query} {format_ago(diff)} ago{where} "
                             f"({format_ist(logged_time)}) saying: \"{d['phrase']}\"",
                         )
+                    elif in_netcafe:
+                        self.privmsg(reply_to, f"I have no record of {query} in {target}")
                     else:
                         self.privmsg(reply_to, f"I have no record of {query}.")
 
