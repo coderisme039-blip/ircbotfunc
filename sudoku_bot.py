@@ -685,6 +685,8 @@ class SudokuBot:
         if not parts:
             return
         command = parts[0].lower()
+        if command.startswith("."):
+            command = "!" + command[1:]
         if command not in ("!call", "!part"):
             return
         if sender.lower() not in self.admins:
@@ -744,6 +746,8 @@ class SudokuBot:
             return
         lower = message.lower()
         command = lower.split(maxsplit=1)[0]
+        if command.startswith("."):
+            command = "!" + command[1:]          # '.' works like '!' for every command
         is_admin = sender.lower() in self.admins
 
         if command in ("!su", ".su"):
