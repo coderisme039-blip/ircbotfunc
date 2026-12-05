@@ -12,6 +12,7 @@ from datetime import datetime, timezone, timedelta
 from flask import Flask
 
 import storage
+import zugzwang_store
 from sudoku_bot import SudokuBot
 
 try:
@@ -29,7 +30,10 @@ except ImportError:
 # ============================================================
 SERVER = os.environ.get("IRC_SERVER", "irc.hybridirc.com")
 PORT = int(os.environ.get("IRC_PORT", "6697"))          # SSL port
-CHANNELS = ["#ChatWithWorld", "#Games", "#CWWHelp", "#global"]
+CHANNELS = ["#ChatWithWorld", "#Games", "#CWWHelp", "#global", "#NetCafe"]   # ChiefOper + MrLogger
+ALL_BOT_CHANNELS = ["#global", "#ChatWithWorld", "#NetCafe", "#Games"]       # MagicalFairy + Zugzwang
+# NickServ password shared by [ChiefOper], [MrLogger], [Magical-Fairy] and Zugzwang
+PA_NICKSERV_PASS = os.environ.get("PA_NICKSERV_PASS", "PAheyhey123").strip()
 YT_CHANNELS = ["#Games", "#ChatWithWorld", "#global", "#NetCafe"]   # where the YouTube bot lives
 YT_NICKSERV_PASS = os.environ.get("YT_NICKSERV_PASS", "heyhey123").strip()
 DEFAULT_ADMIN = "Antonio"
@@ -44,7 +48,7 @@ COMMAND_COOLDOWN = 10  # seconds between .yt searches
 # ---------------- MagicalFairy star game settings ----------------
 # All game tuning lives here. For quick testing you can shorten these via
 # environment variables (and remove them again for production).
-FAIRY_CHANNEL = "#global"                                              # game runs ONLY here
+FAIRY_GAME_CHANNELS = ["#global", "#NetCafe"]   # the star game runs here - separate star, timer and scores per channel
 FAIRY_MIN_MINUTES = float(os.environ.get("FAIRY_MIN_MINUTES", "40"))   # min gap between stars
 FAIRY_MAX_MINUTES = float(os.environ.get("FAIRY_MAX_MINUTES", "60"))   # max gap between stars
 FAIRY_CATCH_SECONDS = float(os.environ.get("FAIRY_CATCH_SECONDS", "60"))  # catch window
@@ -63,6 +67,49 @@ ADMIN_NICKS = {"antonio", "starboy", "sasha", "juggu", "antoniox"}
 WEB_CLIENT_MSG = ("Visit https://worldofantonio.vercel.app and try out our web-based IRC client"
                   "—connect, chat, and experience IRC right from your browser!")
 WEB_CLIENT_CHANNELS = ("#chatwithworld", "#games", "#global")
+
+# ============================================================
+# SHARED HELPERS
+# ============================================================
+PINK, RED, BLUE, GREEN, YELLOW = "13", "04", "12", "09", "08"   # mIRC colour numbers
+IST = timezone(timedelta(hours=5, minutes=30))                    # Indian Standard Time
+
+
+def fx(text, color=None, bold=False):
+    """mIRC formatting: optional colour and/or bold around text."""
+    out = text
+    if color:
+        out = f"\x03{color}{out}\x03"
+    if bold:
+        out = f"\x02{out}\x02"
+    return out
+
+
+def norm_cmd(message):
+    """Let '.' work like '!' for bot commands: '.seen bob' -> '!seen bob'."""
+    if len(message) > 1 and message[0] == "." and message[1] not in ". \t":
+        return "!" + message[1:]
+    return message
+
+
+def format_ago(seconds):
+    """14h 41m 23s  /  3d 2h 5m  /  2w 3d 4h  /  1mo 2w 3d  (three units, largest first)."""
+    remaining = max(0, int(seconds))
+    values = []
+    for name, size in (("mo", 30 * 86400), ("w", 7 * 86400), ("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
+        values.append((name, remaining // size))
+        remaining %= size
+    start = next((i for i, (_, v) in enumerate(values) if v), len(values) - 1)
+    return " ".join(f"{v}{n}" for n, v in values[start:start + 3])
+
+
+def format_ist(dt_utc):
+    """Indian time, 12-hour clock, with weekday and month name: Fri, 04 Dec 2026 10:25:06 PM IST"""
+    local = dt_utc.astimezone(IST)
+    hour12 = local.hour % 12 or 12
+    ampm = "AM" if local.hour < 12 else "PM"
+    return f"{local:%a, %d %b %Y} {hour12}:{local:%M:%S} {ampm} IST"
+
 
 # ============================================================
 # WEB SERVER (for Render health checks / keep-alive)
@@ -752,12 +799,120 @@ class TextLab:
     TRANSFORM_STYLES = FONT_STYLES + ("glitch", "zalgo-low", "zalgo-medium", "zalgo-high")
 
 
+# ---------------- ChiefOper help screens (pink commands, bold headings) ----------------
+def _cmds(*names):
+    return " · ".join(fx(n, PINK) for n in names)
+
+
+def _bullet(cmd, desc):
+    return f"• {fx(cmd, PINK)} – {desc}"
+
+
+def usercmd_lines():
+    b = lambda t: fx(t, None, True)
+    return [
+        b("🤖 ChiefOper Commands"),
+        b("🎭 Actions"),
+        _cmds("!slap", "!hug", "!cookie", "!greet", "!roast", "!compliment"),
+        b("🎉 Fun"),
+        _cmds("!joke", "!fact", "!bio", "!profile"),
+        b("✨ Stylizers"),
+        _cmds("!mock", "!vapor", "!flip", "!reverse", "!rot13", "!morse", "!binary", "!decode"),
+        b("📝 Formatting"),
+        _cmds("!rainbow", "!bold", "!underline", "!spoiler"),
+        b("🔤 TextLab"),
+        _cmds("!ascii", "!font", "!glitch", "!zalgo", "!mirror", "!upside", "!box", "!wave"),
+        f"📖 Type {fx('!texthelp', PINK)} to see the full list of TextLab commands.",
+        b("🛠️ Utilities"),
+        _bullet("!calc", "Calculator"),
+        _bullet("!stats", "View statistics"),
+        _bullet("!unit", "Unit conversion"),
+        _bullet("!timezones", "Time zone information"),
+        _bullet("!urlencode", "Encode URLs"),
+        _bullet("!urldecode", "Decode URLs"),
+        _bullet("!note", "Save a note"),
+        _bullet("!read", "Read saved notes"),
+        _bullet("!reminder <min> <msg>", "Set a reminder"),
+        b("📩 Logger & Mail"),
+        _bullet("!seen <nick>", "Check when a user was last seen"),
+        _bullet(".tell <nick> <msg>", "Send an offline message"),
+        b("🛒 Shop"),
+        _bullet("!shop", "Browse the shop"),
+        b("🎮 Games & FAQs"),
+        _bullet("!faquno", "UNO help and information"),
+        _bullet("!faqsudoku", "Sudoku help and information"),
+    ]
+
+
+def texthelp_lines():
+    b = lambda t: fx(t, None, True)
+    p = lambda t: fx(t, PINK)
+    names = lambda items: ", ".join(p(i) for i in items)
+    bar_cmd = '!bar <pct> ["label"]'
+    return [
+        b("🔤 TextLab Commands"),
+        b("ASCII Art"),
+        f"• {p('!ascii [font] <text>')} – Convert text into ASCII art.",
+        f"   • Fonts: {names(TextLab.ASCII_FONTS)}",
+        b("Font Styles"),
+        f"• {p('!font <style> <text>')} – Change text appearance.",
+        f"   • Styles: {names(TextLab.FONT_STYLES)}",
+        b("Text Effects"),
+        f"• {p('!glitch <text>')} – Apply a glitch effect.",
+        f"• {p('!zalgo [low|medium|high] <text>')} – Add a Zalgo effect.",
+        f"• {p('!mirror <text>')} – Mirror your text.",
+        f"• {p('!upside <text>')} – Flip your text upside down.",
+        f"• {p('!wave <text>')} – Apply a wave effect.",
+        f"• {p('!gradient <text>')} – Apply a gradient effect.",
+        f"• {p('!rainbow2 <text>')} – Add rainbow colors.",
+        b("Text Containers"),
+        f"• {p('!box [single|double|rounded|heavy] <text>')} – Put text inside a decorative box.",
+        b("Animations & Progress"),
+        f"• {p('!type <text>')} – Display a typing effect.",
+        f"• {p('!loading <text>')} – Show a loading animation.",
+        f"• {p(bar_cmd)} – Generate a progress bar.",
+        b("Advanced Effects"),
+        f"• {p('!matrix <text>')} – Apply a Matrix-style effect.",
+        f"• {p('!explode <text>')} – Explode text into pieces.",
+        f"• {p('!implode <text>')} – Bring text together.",
+        f"• {p('!scramble <text>')} – Scramble text.",
+        f"• {p('!firetxt <text>')} – Add a fire effect.",
+        f"• {p('!neon <text>')} – Add a neon effect.",
+        f"• {p('!terminal <text>')} – Apply a terminal-style effect.",
+        b("Universal Transformer"),
+        f"• {p('!transform <style> <text>')} – Transform text using a selected style.",
+        f"   • Styles: {names(TextLab.TRANSFORM_STYLES)}",
+    ]
+
+
+def netcafe_rules_lines():
+    b = lambda t: fx(t, None, True)
+    return [
+        b("--- #Netcafe Rules ---"),
+        f"1. {b('Respect Everyone:')} Treat everyone with respect. Harassment, hate speech, and abusive behavior are strictly prohibited.",
+        f"2. {b('Complaints:')} Provide valid evidence when submitting a complaint.",
+        f"3. {b('Admin Support:')} Contact the admins for any administrative assistance or support.",
+        f"4. {b('Commands:')} Always use {fx('!usercmd-', PINK)} for all commands.",
+    ]
+
+
+def netcafe_welcome_lines(nick):
+    return [
+        f"👋 {fx('Welcome', BLUE)}, {nick}, to #{fx('netcafe', None, True)}",
+        fx("We're glad to have you here! 🎉", BLUE),
+        f"📜 Type {fx('!netcafehelp', PINK)} to view the rules and get help.",
+        f"🤖 Type {fx('!usercmd-', PINK)} to explore all the commands and features I offer.",
+        fx("Enjoy your stay and have fun! ❤️", RED, True),
+    ]
+
+
 # ============================================================
 # BOT 1: CHIEFOPER
 # ============================================================
 class ChiefOper(IRCBot):
     def __init__(self):
-        super().__init__("ChiefOper", f"ChiefOper Official (Operator: {DEFAULT_ADMIN})")
+        super().__init__("[ChiefOper]", "ChiefOper")
+        self.nickserv_pass = PA_NICKSERV_PASS
         self.data_file = "chief_data.json"
         self.lock = threading.Lock()
         self.user_data = self.load_data()
@@ -820,9 +975,12 @@ class ChiefOper(IRCBot):
                 elif chan_lower == "#global":
                     self.privmsg(
                         target_chan,
-                        f"👋 Welcome {sender_nick} to #global ! Say .helpglobal for the "
+                        f"👋 Welcome {sender_nick} to #global ! Say !globalhelp for the "
                         f"rules or !usercmd- to see everything I can do."
                     )
+                elif chan_lower == "#netcafe":
+                    for welcome_line in netcafe_welcome_lines(sender_nick):
+                        self.privmsg(target_chan, welcome_line)
 
                 if chan_lower in WEB_CLIENT_CHANNELS and self.use_link:
                     # sent privately to the joining user as a NOTICE (like /notice username ...)
@@ -836,6 +994,7 @@ class ChiefOper(IRCBot):
             message = " ".join(parts[3:])
             if message.startswith(':'):
                 message = message[1:]
+            message = norm_cmd(message)      # '.' works like '!' for every command
 
             if target == self.nickname:
                 target = sender_nick
@@ -865,7 +1024,7 @@ class ChiefOper(IRCBot):
                 if message == "!onlyadm-":
                     self.only_admin_mode = not self.only_admin_mode
                     self.privmsg(target, f"Admin-Only Lock: {'ENABLED' if self.only_admin_mode else 'DISABLED'}")
-                elif message.startswith(".pm ") or message.startswith(".passmsg "):
+                elif message.startswith("!pm ") or message.startswith("!passmsg "):
                     args = message.split(maxsplit=2)
                     if len(args) > 2:
                         self.privmsg(args[1], args[2])
@@ -882,7 +1041,7 @@ class ChiefOper(IRCBot):
                     self.animations_enabled = False
                     self.privmsg(target, "TextLab animations [OFF] (effects will send a single static line instead)")
 
-            if message == ".helpcww" and target.lower() != "#global":
+            if message == "!helpcww" and target.lower() != "#global":
                 rules = [
                     "--- #ChatWithWorld Rules ---",
                     "1. Respect everyone. No harassment or hate speech.",
@@ -893,7 +1052,7 @@ class ChiefOper(IRCBot):
                 for r in rules:
                     self.privmsg(target, r)
 
-            elif message == ".helpglobal":
+            elif message == "!globalhelp":
                 global_rules = [
                     "--- #global Rules ---",
                     "1. Respect everyone. No harassment or hate speech.",
@@ -904,20 +1063,13 @@ class ChiefOper(IRCBot):
                 for r in global_rules:
                     self.privmsg(target, r)
 
+            elif message == "!netcafehelp":
+                for rule_line in netcafe_rules_lines():
+                    self.privmsg(target, rule_line)
+
             elif message in ["!usercmd", "!usercmd-"]:
-                cmds_1 = "Actions: !slap, !hug, !cookie, !greet, !roast, !compliment | Fun: !joke, !fact, !bio, !profile"
-                cmds_2 = "Stylizers: !mock, !vapor, !flip, !reverse, !rot13, !morse, !binary, !decode"
-                cmds_3 = "Formatting: !rainbow, !bold, !underline, !spoiler"
-                cmds_4 = "Utils: !calc, !stats, !unit, !timezones, !urlencode, !urldecode, !note, !read, !reminder <min> <msg>"
-                cmds_5 = "Logger/Mail: !seen <nick>, .tell <nick> <msg>"
-                cmds_6 = "TextLab: !ascii, !font, !glitch, !zalgo, !mirror, !upside, !box, !wave -- see !texthelp for the full list"
-                self.privmsg(target, "--- ChiefOper Commands ---")
-                self.privmsg(target, cmds_1)
-                self.privmsg(target, cmds_2)
-                self.privmsg(target, cmds_3)
-                self.privmsg(target, cmds_4)
-                self.privmsg(target, cmds_5)
-                self.privmsg(target, cmds_6)
+                for help_line in usercmd_lines():
+                    self.privmsg(target, help_line)
 
             if self.functional_mode:
                 self.process_user_commands(sender_nick, target, message)
@@ -1295,7 +1447,7 @@ class ChiefOper(IRCBot):
 
                 threading.Thread(target=run_scramble, daemon=True).start()
 
-        elif cmd == "!fire":
+        elif cmd == "!firetxt":
             if text_arg:
                 for line in TextLab.fire(text_arg):
                     self.privmsg(target, line)
@@ -1329,22 +1481,8 @@ class ChiefOper(IRCBot):
             self.privmsg(target, result)
 
         elif cmd == "!texthelp":
-            lines = [
-                "--- TextLab Commands ---",
-                f"!ascii [font] <text> - fonts: {', '.join(TextLab.ASCII_FONTS)}",
-                f"!font <style> <text> - styles: {', '.join(TextLab.FONT_STYLES)}",
-                "!glitch <text> | !zalgo [low|medium|high] <text>",
-                "!mirror <text> | !upside <text>",
-                "!box [single|double|rounded|heavy] <text>",
-                "!wave <text> | !gradient <text> | !rainbow2 <text>",
-                "!type <text> | !loading <text> | !bar <pct> [\"label\"]",
-                "!matrix <text> | !explode <text> | !implode <text> | !scramble <text>",
-                "!fire <text> | !neon <text> | !terminal <text>",
-                f"!transform <style> <text> - styles: {', '.join(TextLab.TRANSFORM_STYLES)}",
-                "(admin) !animson / !animsoff - toggle animated multi-message effects",
-            ]
-            for line in lines:
-                self.privmsg(target, line)
+            for help_line in texthelp_lines():
+                self.privmsg(target, help_line)
 
 
 # ============================================================
@@ -1352,7 +1490,8 @@ class ChiefOper(IRCBot):
 # ============================================================
 class MrLogger(IRCBot):
     def __init__(self):
-        super().__init__("MrLogger", f"Logger & Messenger (Operator: {DEFAULT_ADMIN})")
+        super().__init__("[MrLogger]", "MrLogger")
+        self.nickserv_pass = PA_NICKSERV_PASS
         self.log_file = "Logger_data.json"
         self.lock = threading.Lock()
         self.data = self.load_data()
@@ -1462,8 +1601,9 @@ class MrLogger(IRCBot):
             if message.startswith(':'):
                 message = message[1:]
 
-            if message.split()[:1] and message.split()[0].lower() == "!alluser":
-                self._handle_alluser(sender_nick, target, message)
+            cmd_message = norm_cmd(message)    # '.' works like '!' (the logged text stays as typed)
+            if cmd_message.split()[:1] and cmd_message.split()[0].lower() == "!alluser":
+                self._handle_alluser(sender_nick, target, cmd_message)
 
             if target.startswith("#"):
                 self._note_presence(target, sender_nick)
@@ -1475,30 +1615,30 @@ class MrLogger(IRCBot):
                 self.data["logs"][sender_nick.lower()] = {
                     "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                     "phrase": message,
+                    "channel": target,
                 }
                 self.save_data()
 
-            if message.startswith("!seen ") or message.startswith(".seen "):
-                args = message.split()
+            if cmd_message.startswith("!seen "):
+                args = cmd_message.split()
                 if len(args) > 1:
                     query = args[1].lower()
+                    reply_to = target if target.startswith("#") else sender_nick
                     if query in self.data["logs"]:
                         d = self.data["logs"][query]
                         logged_time = datetime.strptime(d['time'], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                        now = datetime.now(timezone.utc)
-                        diff = int((now - logged_time).total_seconds())
-
-                        hours = diff // 3600
-                        minutes = (diff % 3600) // 60
-                        seconds = diff % 60
-
-                        time_str = f"{hours}h {minutes}m {seconds}s ago"
-                        self.privmsg(target, f"I last saw {query} {time_str} (UTC time: {d['time']}) saying: \"{d['phrase']}\"")
+                        diff = (datetime.now(timezone.utc) - logged_time).total_seconds()
+                        where = f" in {d['channel']}" if d.get("channel") else ""
+                        self.privmsg(
+                            reply_to,
+                            f"I last saw {query} {format_ago(diff)} ago{where} "
+                            f"({format_ist(logged_time)}) saying: \"{d['phrase']}\"",
+                        )
                     else:
-                        self.privmsg(target, f"I have no record of {query}.")
+                        self.privmsg(reply_to, f"I have no record of {query}.")
 
-            if message.startswith(".tell ") or message.startswith("!tell "):
-                args = message.split(maxsplit=2)
+            if cmd_message.startswith("!tell "):
+                args = cmd_message.split(maxsplit=2)
                 if len(args) >= 3:
                     recipient = args[1].lower()
                     if recipient not in self.data["mailbox"]:
@@ -1613,14 +1753,15 @@ class YoutubeSearch(IRCBot):
         if target == self.nickname:
             target = sender_nick
 
-        if not message.lower().startswith(".yt"):
+        message = norm_cmd(message)          # '.yt' and '!yt' both work
+        if not message.lower().startswith("!yt"):
             return
         if len(message) > 3 and not message[3].isspace():
             return
 
         query = message[3:].strip()
         if not query:
-            self.privmsg(target, "Usage: .yt <search terms>")
+            self.privmsg(target, "Usage: !yt <search terms>  (or .yt)")
             return
 
         with self.search_lock:
@@ -1641,14 +1782,14 @@ class YoutubeSearch(IRCBot):
             title, url = result
             if len(title) > 180:
                 title = title[:177] + "..."
-            self.privmsg(target, f"\x02:youtube: YOUTUBE | {title} \x02")
+            self.privmsg(target, f"\x02:youtube: YOUTUBE | {title} —\x02")
             self.privmsg(target, f"\x02{url} \x02")   # space before the closing bold keeps the link clickable
 
         threading.Thread(target=do_search, daemon=True).start()
 
 
 # ============================================================
-# BOT 5: MAGICALFAIRY  (star-catching game, #global only)
+# BOT 5: MAGICALFAIRY  (star-catching game, separate game per channel)
 # ------------------------------------------------------------
 # - A single game thread owns the whole spawn -> catch/expire -> reschedule
 #   cycle, so there can never be two stars or two timers, even if the IRC
@@ -1666,28 +1807,44 @@ STAR_NAMES = [
 ]
 
 
+class FairyRoom:
+    """
+    The star game in ONE channel: its own star, timer and on/off switch.
+    (Scores and the leaderboard are kept per channel in storage.py.)
+    """
+
+    def __init__(self, name):
+        self.name = name
+        self.key = name.lower()
+        self.state_lock = threading.Lock()
+        self.active = None                  # the one live star in this channel (or None)
+        self.caught_event = threading.Event()
+        self.in_channel = False             # True once the bot is really inside this channel
+        self.enabled = True
+        self.next_spawn = None
+        self.name_bag = []
+        self.last_name = None
+        self.notice_times = {"none": 0.0, "protected": 0.0}
+
+
 class MagicalFairy(IRCBot):
+    ADMIN_COMMANDS = ("!stargame", "!fminmin", "!fmaxmin", "!fcsec")
+
     def __init__(self):
         super().__init__(
+            "[Magical-Fairy]",
             "MagicalFairy",
-            f"MagicalFairy star game (Operator: {DEFAULT_ADMIN})",
-            channels=[FAIRY_CHANNEL],
+            channels=list(ALL_BOT_CHANNELS),
             send_delay=0.4,  # small delay keeps multi-line announcements from flooding
         )
-        self.state_lock = threading.Lock()
-        self.active = None                       # the one live star (or None)
-        self.caught_event = threading.Event()
-        self.in_channel = False                  # True once we are really inside FAIRY_CHANNEL
-        self._name_bag = []
-        self._last_name = None
-        self._next_spawn = None
-        self._notice_times = {"none": 0.0, "protected": 0.0}
+        self.nickserv_pass = PA_NICKSERV_PASS
+        # One independent game per game channel (#global and #NetCafe)
+        self.rooms = {name.lower(): FairyRoom(name) for name in FAIRY_GAME_CHANNELS}
         self._cmd_times = {}
         self._notice_lock = threading.Lock()
         self._game_started = False
         self._game_start_lock = threading.Lock()
-        # Live settings (admins can change them with !stargame / !fminmin / !fmaxmin / !fcsec)
-        self.game_enabled = True
+        # Live timings, shared by all channels (admins: !fminmin / !fmaxmin / !fcsec)
         self.min_minutes = FAIRY_MIN_MINUTES
         self.max_minutes = FAIRY_MAX_MINUTES
         self.catch_seconds = FAIRY_CATCH_SECONDS
@@ -1698,13 +1855,13 @@ class MagicalFairy(IRCBot):
         """Bold + yellow (mIRC colour 08), reset afterwards."""
         return f"\x02\x0308{text}\x0F"
 
-    def _say(self, lines):
+    def _say(self, room, lines):
         for line in lines:
-            self.privmsg(FAIRY_CHANNEL, self._y(line))
+            self.privmsg(room.name, self._y(line))
 
-    # ---------------- game thread ----------------
+    # ---------------- start / settings ----------------
     def start_game(self):
-        """Start the game loop once, no matter how many times this is called."""
+        """Start one game loop per channel, once, no matter how many times this is called."""
         with self._game_start_lock:
             if self._game_started:
                 return
@@ -1714,9 +1871,9 @@ class MagicalFairy(IRCBot):
         except Exception as exc:
             print(f"[{self.nickname}] Storage init failed (will retry on use): {exc}")
         self._load_settings()
-        threading.Thread(target=self._game_loop, daemon=True).start()
+        for room in self.rooms.values():
+            threading.Thread(target=self._game_loop, args=(room,), daemon=True).start()
 
-    # ---------------- admin-adjustable settings ----------------
     @staticmethod
     def _parse_number(text):
         try:
@@ -1735,61 +1892,274 @@ class MagicalFairy(IRCBot):
         """Apply settings an admin saved earlier; otherwise the defaults stay (40 / 60 / 60)."""
         def read(key):
             try:
-                return self._parse_number(storage.get_meta(key))
+                return storage.get_meta(key)
             except Exception:
                 return None
 
-        low, high, secs = read("fairy_min_minutes"), read("fairy_max_minutes"), read("fairy_catch_seconds")
+        low = self._parse_number(read("fairy_min_minutes"))
+        high = self._parse_number(read("fairy_max_minutes"))
+        secs = self._parse_number(read("fairy_catch_seconds"))
         new_min = low if low and low > 0 else self.min_minutes
         new_max = high if high and high > 0 else self.max_minutes
         if new_min <= new_max:
             self.min_minutes, self.max_minutes = new_min, new_max
         if secs and secs >= 5:
             self.catch_seconds = secs
-        try:
-            if storage.get_meta("fairy_enabled") == "0":
-                self.game_enabled = False
-        except Exception:
-            pass
+        for room in self.rooms.values():
+            flag = read(f"fairy_enabled:{room.key}")
+            if flag is None and room.key == "#global":
+                flag = read("fairy_enabled")          # setting saved before channels were separate
+            if flag == "0":
+                room.enabled = False
 
-    def _set_enabled(self, on):
-        self.game_enabled = on
-        self._save_setting("fairy_enabled", "1" if on else "0")
+    def _random_interval_seconds(self):
+        lo = min(self.min_minutes, self.max_minutes)
+        hi = max(self.min_minutes, self.max_minutes)
+        return random.uniform(lo, hi) * 60
+
+    def _schedule_next(self, room):
+        room.next_spawn = time.time() + self._random_interval_seconds()
+        self._save_setting(f"next_spawn:{room.key}", f"{room.next_spawn:.0f}")
+        mins = (room.next_spawn - time.time()) / 60
+        print(f"[{self.nickname}] Next star in {room.name} in {mins:.1f} minutes.")
+
+    def _load_next_spawn(self, room):
+        saved = None
+        try:
+            saved = storage.get_meta(f"next_spawn:{room.key}")
+            if saved is None and room.key == "#global":
+                saved = storage.get_meta("next_spawn")    # saved before channels were separate
+        except Exception as exc:
+            print(f"[{self.nickname}] Could not read next spawn time: {exc}")
+        value = self._parse_number(saved)
+        now = time.time()
+        if value is None:
+            self._schedule_next(room)
+        elif value < now:
+            room.next_spawn = now + 30   # we were offline past the due time: spawn shortly after startup
+        else:
+            room.next_spawn = value
+
+    def _set_enabled(self, room, on):
+        room.enabled = on
+        self._save_setting(f"fairy_enabled:{room.key}", "1" if on else "0")
         if on:
-            self._schedule_next()          # resume: the next star comes after a fresh wait
+            self._schedule_next(room)          # resume: the next star comes after a fresh wait
         else:
             cancelled = False
-            with self.state_lock:
-                star = self.active
+            with room.state_lock:
+                star = room.active
                 if star is not None and not star["resolved"]:
                     star["resolved"] = True    # stop the current star quietly
-                    self.active = None
+                    room.active = None
                     cancelled = True
             if cancelled:
-                self.caught_event.set()        # wakes the game thread; no vanish message
+                room.caught_event.set()        # wakes the game thread; no vanish message
 
-    def _handle_admin(self, sender, reply_to, message):
+    # ---------------- game loop (one per channel) ----------------
+    def _game_loop(self, room):
+        self._load_next_spawn(room)
+        while True:
+            try:
+                if not room.enabled:                    # paused by an admin: stay connected, no stars
+                    time.sleep(5)
+                    continue
+                remaining = room.next_spawn - time.time()
+                if remaining > 0:
+                    time.sleep(min(remaining, 15))
+                    continue
+                if not (self.running and self._registered and room.in_channel):
+                    time.sleep(5)
+                    continue
+                self._run_star_event(room)
+            except Exception as exc:
+                print(f"[{self.nickname}] Game loop error in {room.name}: {type(exc).__name__}: {exc}")
+                time.sleep(30)
+
+    def _pick_name(self, room):
+        if not room.name_bag:
+            bag = STAR_NAMES[:]
+            random.shuffle(bag)
+            if bag and bag[-1] == room.last_name:   # last item is popped first
+                bag[0], bag[-1] = bag[-1], bag[0]
+            room.name_bag = bag
+        name = room.name_bag.pop()
+        room.last_name = name
+        return name
+
+    def _run_star_event(self, room):
+        name = self._pick_name(room)
+        catchable = random.random() >= FAIRY_UNCATCHABLE_CHANCE
+        star = {"name": name, "catchable": catchable, "resolved": False}
+        with room.state_lock:
+            room.caught_event.clear()
+            room.active = star
+
+        print(f"[{self.nickname}] Star '{name}' appeared in {room.name} (catchable={catchable}).")
+        self._say(room, [
+            f"{FAIRY_STAR} MAGICAL STAR HAS APPEARED! {FAIRY_STAR}",
+            f"✨ A star named {name} has appeared in {room.name}",
+            "🎯 Type !catch or !grab to catch it!",
+            f"🏆 Reward: +{FAIRY_REWARD} {FAIRY_STAR} Star!",
+            f"⏳ Hurry, the magic fades in {int(self.catch_seconds)} seconds!",
+        ])
+
+        caught = room.caught_event.wait(self.catch_seconds)
+
+        expired = False
+        if not caught:
+            with room.state_lock:
+                if not star["resolved"]:      # nobody claimed it in the meantime
+                    star["resolved"] = True
+                    expired = True
+        with room.state_lock:
+            room.active = None
+
+        if expired:
+            if catchable:
+                self._say(room, [
+                    f"{FAIRY_STAR} 💨 OH NO! {name} HAS VANISHED! 💨 {FAIRY_STAR}",
+                    "⏳ Nobody managed to catch this magical star in time",
+                    "🧚 MagicalFairy has whisked it away into another dimension",
+                    "💫 Stay alert, the next star may be even rarer!",
+                ])
+            else:
+                self._say(room, [
+                    f"{FAIRY_STAR} 💨 OH NO! {name} has vanished into the magical universe! 💨 {FAIRY_STAR}",
+                    "🧚 MagicalFairy reveals that this star was enchanted and could not be caught!",
+                    "🍀 Better luck on the next appearance!",
+                ])
+
+        self._schedule_next(room)
+
+    # ---------------- anti-spam helpers ----------------
+    def _notice_ok(self, room, kind):
+        with self._notice_lock:
+            now = time.monotonic()
+            if now - room.notice_times[kind] < FAIRY_NOTICE_COOLDOWN:
+                return False
+            room.notice_times[kind] = now
+            return True
+
+    def _cmd_ok(self, room, nick, cmd):
+        key = (room.key, nick.lower(), cmd)
+        with self._notice_lock:
+            now = time.monotonic()
+            if now - self._cmd_times.get(key, 0.0) < FAIRY_CMD_COOLDOWN:
+                return False
+            self._cmd_times[key] = now
+            if len(self._cmd_times) > 500:   # keep memory bounded
+                cutoff = now - 60
+                self._cmd_times = {k: v for k, v in self._cmd_times.items() if v > cutoff}
+            return True
+
+    # ---------------- IRC events ----------------
+    def handle_message(self, line):
+        parts = line.split(' ')
+        if len(parts) < 2:
+            return
+
+        if parts[1] == "001":
+            for room in self.rooms.values():
+                room.in_channel = False
+            return
+
+        if parts[1] == "JOIN":
+            sender = parts[0].split('!')[0].lstrip(':')
+            chan = parts[2].lstrip(':') if len(parts) > 2 else ""
+            room = self.rooms.get(chan.lower())
+            if room and sender.lower() == self.nickname.lower():
+                room.in_channel = True
+            return
+
+        if parts[1] == "KICK" and len(parts) >= 4:
+            room = self.rooms.get(parts[2].lower())
+            if room and parts[3].lower() == self.nickname.lower():
+                room.in_channel = False
+
+                def rejoin(channel_name=room.name):
+                    time.sleep(5)
+                    self.send(f"JOIN {channel_name}")
+
+                threading.Thread(target=rejoin, daemon=True).start()
+            return
+
+        if parts[1] != "PRIVMSG" or len(parts) < 4:
+            return
+
+        sender = parts[0].split('!')[0].lstrip(':')
+        target = parts[2]
+        message = " ".join(parts[3:])
+        if message.startswith(':'):
+            message = message[1:]
+        message = norm_cmd(message.strip())      # '.' works like '!'
+        if not message:
+            return
+
+        cmd = message.split()[0].lower()
+        room = self.rooms.get(target.lower())
+
+        # Admin commands work in a game channel or in a private message to the bot.
+        if cmd in self.ADMIN_COMMANDS:
+            in_pm = target.lower() == self.nickname.lower()
+            if sender.lower() in ADMIN_NICKS and (in_pm or room is not None):
+                self._handle_admin(sender, sender if in_pm else target, message, room)
+            return
+
+        if room is None:
+            return  # the game only lives in the game channels
+
+        if cmd in ("!catch", "!grab"):
+            self._handle_catch(sender, room)
+        elif cmd == "!top":
+            if self._cmd_ok(room, sender, cmd):
+                self._handle_top(room)
+        elif cmd == "!mystars":
+            if self._cmd_ok(room, sender, cmd):
+                self._handle_mystars(sender, room)
+
+    # ---------------- admin commands ----------------
+    def _handle_admin(self, sender, reply_to, message, room_context):
         parts = message.split()
         cmd = parts[0].lower()
-        arg = parts[1] if len(parts) > 1 else None
+        args = parts[1:]
 
         if cmd == "!stargame":
-            if arg is None or arg.lower() not in ("on", "off"):
-                state = "ON" if self.game_enabled else "OFF"
-                self.privmsg(reply_to, f"Star game is {state}. Use: !stargame on/off")
-                return
-            self._set_enabled(arg.lower() == "on")
-            if self.game_enabled:
-                mins = max(0, (self._next_spawn - time.time()) / 60)
-                self.privmsg(reply_to, f"Star game is now ON. Next star in about {mins:.0f} minutes")
+            choice, chan_arg = None, None
+            for arg in args:
+                if arg.lower() in ("on", "off"):
+                    choice = arg.lower()
+                elif arg.startswith("#"):
+                    chan_arg = arg.lower()
+            if chan_arg:
+                room = self.rooms.get(chan_arg)
+                if room is None:
+                    names = " and ".join(r.name for r in self.rooms.values())
+                    self.privmsg(reply_to, f"The star game runs only in {names}")
+                    return
+                rooms = [room]
+            elif room_context is not None:
+                rooms = [room_context]
             else:
-                self.privmsg(reply_to, "Star game is now OFF. The bot stays connected. Use !stargame on to resume")
+                rooms = list(self.rooms.values())     # private message without a channel: all of them
+
+            if choice is None:
+                status = " | ".join(f"{r.name} {'ON' if r.enabled else 'OFF'}" for r in rooms)
+                self.privmsg(reply_to, f"Star game: {status}. Use: !stargame on/off [#channel]")
+                return
+            for room in rooms:
+                self._set_enabled(room, choice == "on")
+                if room.enabled:
+                    mins = max(0, (room.next_spawn - time.time()) / 60)
+                    self.privmsg(reply_to, f"Star game is now ON in {room.name} (next star in about {mins:.0f} minutes)")
+                else:
+                    self.privmsg(reply_to, f"Star game is now OFF in {room.name} (the bot stays connected)")
             return
 
         if cmd in ("!fminmin", "!fmaxmin"):
             is_min = cmd == "!fminmin"
             current = self.min_minutes if is_min else self.max_minutes
-            value = self._parse_number(arg)
+            value = self._parse_number(args[0] if args else None)
             if value is None:
                 self.privmsg(reply_to, f"{cmd} is currently {current:g} minutes. Use: {cmd} <minutes>")
                 return
@@ -1809,16 +2179,14 @@ class MagicalFairy(IRCBot):
                 self.max_minutes = value
                 self._save_setting("fairy_max_minutes", f"{value:g}")
             label = "Minimum" if is_min else "Maximum"
-            if self.game_enabled:
-                self._schedule_next()      # apply right away to the next star
-                mins = max(0, (self._next_spawn - time.time()) / 60)
-                self.privmsg(reply_to, f"{label} is now {value:g} minutes. Next star in about {mins:.0f} minutes")
-            else:
-                self.privmsg(reply_to, f"{label} is now {value:g} minutes (star game is OFF)")
+            for room in self.rooms.values():
+                if room.enabled:
+                    self._schedule_next(room)      # apply right away to the next star
+            self.privmsg(reply_to, f"{label} is now {value:g} minutes for every channel (next stars re-timed)")
             return
 
         if cmd == "!fcsec":
-            value = self._parse_number(arg)
+            value = self._parse_number(args[0] if args else None)
             if value is None:
                 self.privmsg(reply_to, f"!fcsec is currently {self.catch_seconds:g} seconds. Use: !fcsec <seconds>")
                 return
@@ -1829,202 +2197,14 @@ class MagicalFairy(IRCBot):
             self._save_setting("fairy_catch_seconds", f"{value:g}")
             self.privmsg(reply_to, f"Catch time is now {value:g} seconds (from the next star)")
 
-    def _random_interval_seconds(self):
-        lo = min(self.min_minutes, self.max_minutes)
-        hi = max(self.min_minutes, self.max_minutes)
-        return random.uniform(lo, hi) * 60
-
-    def _schedule_next(self):
-        self._next_spawn = time.time() + self._random_interval_seconds()
-        try:
-            storage.set_meta("next_spawn", f"{self._next_spawn:.0f}")
-        except Exception as exc:
-            print(f"[{self.nickname}] Could not save next spawn time: {exc}")
-        mins = (self._next_spawn - time.time()) / 60
-        print(f"[{self.nickname}] Next star in {mins:.1f} minutes.")
-
-    def _load_next_spawn(self):
-        saved = None
-        try:
-            saved = storage.get_meta("next_spawn")
-        except Exception as exc:
-            print(f"[{self.nickname}] Could not read next spawn time: {exc}")
-        try:
-            t = float(saved) if saved is not None else None
-        except ValueError:
-            t = None
-        now = time.time()
-        if t is None:
-            self._schedule_next()
-        elif t < now:
-            self._next_spawn = now + 30  # we were offline past the due time: spawn shortly after startup
-        else:
-            self._next_spawn = t
-
-    def _game_loop(self):
-        self._load_next_spawn()
-        while True:
-            try:
-                if not self.game_enabled:               # paused by an admin: stay connected, no stars
-                    time.sleep(5)
-                    continue
-                remaining = self._next_spawn - time.time()
-                if remaining > 0:
-                    time.sleep(min(remaining, 15))
-                    continue
-                if not (self.running and self._registered and self.in_channel):
-                    time.sleep(5)
-                    continue
-                self._run_star_event()
-            except Exception as exc:
-                print(f"[{self.nickname}] Game loop error: {type(exc).__name__}: {exc}")
-                time.sleep(30)
-
-    def _pick_name(self):
-        if not self._name_bag:
-            bag = STAR_NAMES[:]
-            random.shuffle(bag)
-            if bag and bag[-1] == self._last_name:   # last item is popped first
-                bag[0], bag[-1] = bag[-1], bag[0]
-            self._name_bag = bag
-        name = self._name_bag.pop()
-        self._last_name = name
-        return name
-
-    def _run_star_event(self):
-        name = self._pick_name()
-        catchable = random.random() >= FAIRY_UNCATCHABLE_CHANCE
-        star = {"name": name, "catchable": catchable, "resolved": False}
-        with self.state_lock:
-            self.caught_event.clear()
-            self.active = star
-
-        print(f"[{self.nickname}] Star '{name}' appeared (catchable={catchable}).")
-        self._say([
-            f"{FAIRY_STAR} MAGICAL STAR HAS APPEARED! {FAIRY_STAR}",
-            f"✨ A star named {name} has appeared in {FAIRY_CHANNEL}",
-            "🎯 Type !catch or !grab to catch it!",
-            f"🏆 Reward: +{FAIRY_REWARD} {FAIRY_STAR} Star!",
-            f"⏳ Hurry, the magic fades in {int(self.catch_seconds)} seconds!",
-        ])
-
-        caught = self.caught_event.wait(self.catch_seconds)
-
-        expired = False
-        if not caught:
-            with self.state_lock:
-                if not star["resolved"]:      # nobody claimed it in the meantime
-                    star["resolved"] = True
-                    expired = True
-        with self.state_lock:
-            self.active = None
-
-        if expired:
-            if catchable:
-                self._say([
-                    f"{FAIRY_STAR} 💨 OH NO! {name} HAS VANISHED! 💨 {FAIRY_STAR}",
-                    "⏳ Nobody managed to catch this magical star in time",
-                    "🧚 MagicalFairy has whisked it away into another dimension",
-                    "💫 Stay alert, the next star may be even rarer!",
-                ])
-            else:
-                self._say([
-                    f"{FAIRY_STAR} 💨 OH NO! {name} has vanished into the magical universe! 💨 {FAIRY_STAR}",
-                    "🧚 MagicalFairy reveals that this star was enchanted and could not be caught!",
-                    "🍀 Better luck on the next appearance!",
-                ])
-
-        self._schedule_next()
-
-    # ---------------- anti-spam helpers ----------------
-    def _notice_ok(self, kind):
-        with self._notice_lock:
-            now = time.monotonic()
-            if now - self._notice_times[kind] < FAIRY_NOTICE_COOLDOWN:
-                return False
-            self._notice_times[kind] = now
-            return True
-
-    def _cmd_ok(self, nick, cmd):
-        key = (nick.lower(), cmd)
-        with self._notice_lock:
-            now = time.monotonic()
-            if now - self._cmd_times.get(key, 0.0) < FAIRY_CMD_COOLDOWN:
-                return False
-            self._cmd_times[key] = now
-            if len(self._cmd_times) > 500:   # keep memory bounded
-                cutoff = now - 60
-                self._cmd_times = {k: v for k, v in self._cmd_times.items() if v > cutoff}
-            return True
-
-    # ---------------- IRC events ----------------
-    def handle_message(self, line):
-        parts = line.split(' ')
-        if len(parts) < 2:
-            return
-
-        if parts[1] == "001":
-            self.in_channel = False
-            return
-
-        if parts[1] == "JOIN":
-            sender = parts[0].split('!')[0].lstrip(':')
-            chan = parts[2].lstrip(':') if len(parts) > 2 else ""
-            if sender.lower() == self.nickname.lower() and chan.lower() == FAIRY_CHANNEL.lower():
-                self.in_channel = True
-            return
-
-        if parts[1] == "KICK" and len(parts) >= 4:
-            if parts[2].lower() == FAIRY_CHANNEL.lower() and parts[3].lower() == self.nickname.lower():
-                self.in_channel = False
-
-                def rejoin():
-                    time.sleep(5)
-                    self.send(f"JOIN {FAIRY_CHANNEL}")
-
-                threading.Thread(target=rejoin, daemon=True).start()
-            return
-
-        if parts[1] != "PRIVMSG" or len(parts) < 4:
-            return
-
-        sender = parts[0].split('!')[0].lstrip(':')
-        target = parts[2]
-        message = " ".join(parts[3:])
-        if message.startswith(':'):
-            message = message[1:]
-        message = message.strip()
-        if not message:
-            return
-
-        cmd = message.split()[0].lower()
-
-        # Admin commands work in #global or in a private message to MagicalFairy.
-        if cmd in ("!stargame", "!fminmin", "!fmaxmin", "!fcsec"):
-            in_pm = target.lower() == self.nickname.lower()
-            if sender.lower() in ADMIN_NICKS and (in_pm or target.lower() == FAIRY_CHANNEL.lower()):
-                self._handle_admin(sender, sender if in_pm else target, message)
-            return
-
-        if target.lower() != FAIRY_CHANNEL.lower():
-            return  # the game lives only in #global
-        if cmd in ("!catch", "!grab"):
-            self._handle_catch(sender)
-        elif cmd == "!top":
-            if self._cmd_ok(sender, cmd):
-                self._handle_top()
-        elif cmd == "!mystars":
-            if self._cmd_ok(sender, cmd):
-                self._handle_mystars(sender)
-
-    # ---------------- commands ----------------
-    def _handle_catch(self, nick):
+    # ---------------- player commands ----------------
+    def _handle_catch(self, nick, room):
         outcome = None
         star_name = None
         total = None
 
-        with self.state_lock:
-            star = self.active
+        with room.state_lock:
+            star = room.active
             if star is None or star["resolved"]:
                 outcome = "none"
             elif not star["catchable"]:
@@ -2033,21 +2213,21 @@ class MagicalFairy(IRCBot):
             else:
                 # Claim the star first (atomic under the lock): nobody else can win it now.
                 star["resolved"] = True
-                self.active = None
+                room.active = None
                 star_name = star["name"]
                 try:
-                    total = storage.add_user_star(nick.lower(), nick, FAIRY_REWARD)
+                    total = storage.add_user_star(nick.lower(), nick, FAIRY_REWARD, channel=room.key)
                     outcome = "caught"
                 except Exception as exc:
                     # Could not save the reward: give the star back instead of losing it.
                     print(f"[{self.nickname}] Storage error while awarding star: {exc}")
                     star["resolved"] = False
-                    self.active = star
+                    room.active = star
                     outcome = "storage_error"
 
         if outcome == "caught":
-            self.caught_event.set()
-            self._say([
+            room.caught_event.set()
+            self._say(room, [
                 f"{FAIRY_STAR} 🎉 AMAZING! {nick} CAUGHT {FAIRY_STAR} {star_name}! 🎉 {FAIRY_STAR}",
                 f"✨ The magical star belongs to {nick}",
                 f"🏆 Reward: +{FAIRY_REWARD} {FAIRY_STAR} Star!",
@@ -2056,35 +2236,35 @@ class MagicalFairy(IRCBot):
             ])
         elif outcome == "protected":
             try:
-                storage.record_failed_attempt(nick.lower(), nick)
+                storage.record_failed_attempt(nick.lower(), nick, channel=room.key)
             except Exception as exc:
                 print(f"[{self.nickname}] Could not record failed attempt: {exc}")
-            if self._notice_ok("protected"):
-                self._say([
+            if self._notice_ok(room, "protected"):
+                self._say(room, [
                     f"🧚 Oh no! {FAIRY_STAR} {star_name} is protected by ancient fairy magic!",
                     f"🍀 Your hands passed right through it, {nick}",
                     "💫 Keep trying your luck!",
                 ])
         elif outcome == "none":
-            if self._notice_ok("none"):
-                self._say([
+            if self._notice_ok(room, "none"):
+                self._say(room, [
                     f"🧚 ✨ MagicalFairy giggles! There is no star to catch right now. {FAIRY_STAR}",
-                    f"⏳ Keep an eye on {FAIRY_CHANNEL} for the next magical star",
+                    f"⏳ Keep an eye on {room.name} for the next magical star",
                 ])
         elif outcome == "storage_error":
-            if self._notice_ok("none"):
-                self._say(["🧚 The star ledger is resting. Try catching it again in a moment!"])
+            if self._notice_ok(room, "none"):
+                self._say(room, ["🧚 The star ledger is resting. Try catching it again in a moment!"])
 
-    def _handle_top(self):
+    def _handle_top(self, room):
         try:
-            top = storage.get_top_star_collectors(FAIRY_LEADERBOARD_SIZE)
+            top = storage.get_top_star_collectors(FAIRY_LEADERBOARD_SIZE, channel=room.key)
         except Exception as exc:
             print(f"[{self.nickname}] Leaderboard error: {exc}")
-            self._say(["🧚 The star ledger is resting. Try again in a moment!"])
+            self._say(room, ["🧚 The star ledger is resting. Try again in a moment!"])
             return
 
         if not top:
-            self._say([
+            self._say(room, [
                 f"{FAIRY_STAR} 🏆 MAGICALFAIRY'S TOP {FAIRY_LEADERBOARD_SIZE} STAR COLLECTORS 🏆 {FAIRY_STAR}",
                 "🧚 Nobody has caught a star yet. Be the first!",
             ])
@@ -2095,14 +2275,14 @@ class MagicalFairy(IRCBot):
         for i, row in enumerate(top, start=1):
             lines.append(f"{medals.get(i, '✨')} {i}. {row['nick']} — {row['stars']} {FAIRY_STAR}")
         lines.append("🧚 Keep catching stars and climb the leaderboard!")
-        self._say(lines)
+        self._say(room, lines)
 
-    def _handle_mystars(self, nick):
+    def _handle_mystars(self, nick, room):
         try:
-            stats = storage.get_user_star_stats(nick.lower())
+            stats = storage.get_user_star_stats(nick.lower(), channel=room.key)
         except Exception as exc:
             print(f"[{self.nickname}] Stats error: {exc}")
-            self._say(["🧚 The star ledger is resting. Try again in a moment!"])
+            self._say(room, ["🧚 The star ledger is resting. Try again in a moment!"])
             return
 
         stars = stats["stars"]
@@ -2125,7 +2305,518 @@ class MagicalFairy(IRCBot):
             lines.append(f"📈 Leaderboard rank: #{stats['rank']}")
         lines.append(f"🍀 Catching status: {status}")
         lines.append("💫 Keep going! More magical stars await you!")
-        self._say(lines)
+        self._say(room, lines)
+
+
+# ============================================================
+# BOT 6: ZUGZWANG  (shop + money, works in #NetCafe only)
+# ------------------------------------------------------------
+# - Joins all the shared channels but only answers / earns in #NetCafe.
+# - Everyone gets $3,000 the first time they join, then $1,000 for every
+#   10 minutes they stay (the 10-minute clock restarts when they leave).
+# - Data lives in its own SQLite file (zugzwang_store.py); people not seen
+#   for 30 days are deleted.
+# - Regular commands work in the channel only; private messages are for
+#   admins (!grantdollar, !shopN <user>) and for Starboy (!superadmincmd).
+# ============================================================
+ZUG_CHANNEL = "#NetCafe"
+ZUG_EXCLUDED = {
+    "hybridirc", "[youtube]", "[chiefoper]", "drsudoku", "druno",
+    "habibi", "[magical-fairy]", "[mrlogger]", "zugzwang",
+}
+ZUG_FIRST_JOIN_BONUS = 3000
+ZUG_EARN_AMOUNT = 1000
+ZUG_EARN_SECONDS = 600
+ZUG_PRUNE_DAYS = 30
+ZUG_COMMAND_COOLDOWN = 2.0       # seconds between commands per user (anti-spam)
+
+ZUG_ITEMS = {
+    1: {"key": "castle", "emoji": "🏰", "name": "Castle", "price": 10_000_000},
+    2: {"key": "crown", "emoji": "👑", "name": "Crown", "price": 500_000},
+    3: {"key": "bike", "emoji": "🏍️", "name": "Bike", "price": 25_000},
+    4: {"key": "greet", "emoji": "✨", "name": "Custom Greet", "price": 3_000},
+    5: {"key": "pookie", "emoji": "🎀", "name": "Pookie Bow", "price": 2_000},
+    6: {"key": "bruno", "emoji": "🐶", "name": "Bruno (Dog)", "price": 5_000},
+    7: {"key": "coco", "emoji": "🐩", "name": "Coco (Poodle)", "price": 7_000},
+    8: {"key": "mimi", "emoji": "🐱", "name": "Mimi (Cat)", "price": 5_000},
+}
+ZUG_ITEM_BY_KEY = {item["key"]: item for item in ZUG_ITEMS.values()}
+ZUG_ITEM_COMMANDS = {f"!{item['key']}": item["key"] for item in ZUG_ITEMS.values() if item["key"] != "greet"}
+
+ZUG_REPLIES = {
+    "bruno": ["Woof woof!", "Bark! Bark!", "Ruff ruff!", "WOOF!", "ARF ARF!", "Grrrr… Woof!"],
+    "coco": ["Yip! Yip!", "Woof! Woof!", "Arf! Arf!", "Yap yap yap!", "Ruffff!"],
+    "mimi": ["Meowww!", "Mew mew!", "Mrrp!", "Prrrrrr… 😻", "Hissss!", "MEEEEOW!", "Nyaa~"],
+    "castle": [
+        "🏰 Welcome to your castle, Your Majesty!",
+        "🔔 Donggg! Donggg! The Royal has arrived!",
+        "{user} has entered their castle!",
+        "🏰 The castle doors open for their owner… {user}",
+        "✨ Welcome home, Lord {user}!",
+        "⚜️ All hail the owner of this castle!",
+    ],
+    "crown": [
+        "👑 The Royal Crown shines!",
+        "🔔 Make way for the Crown!",
+        "💎 The Legendary Crown has arrived!",
+        "✨ All hail the Crown Bearer!",
+        "👑 The Crown of Majesty!",
+    ],
+    "bike": ["Vrooooom!", "Brrrrrrrr!", "Rrrrrrrr!", "Vroom Vroom!", "Nyooooooom!", "Brmmmmmm!", "Skrrrrrrt!"],
+}
+
+
+def zug_shop_lines():
+    def row(num):
+        item = ZUG_ITEMS[num]
+        price = f"{item['price']:,}"
+        return f"{num}.{item['emoji']} {fx(item['name'], None, True)} 💲 {fx(price, GREEN, True)}"
+
+    lines = [fx("╭─── [OUR SHOP]  ───╮", PINK, True)]
+    lines += [row(n) for n in (1, 2, 3, 4, 5)]
+    lines.append(fx("────── 🐾 PET SHOP 🐾 ──────", PINK, True))
+    lines += [row(n) for n in (6, 7, 8)]
+    lines.append(fx("╰── ✨ HAPPY SHOPPING! ──╯", PINK, True))
+    lines.append(f"🛒 Buy with {fx('!shop<number>', PINK)} - for example {fx('!shop3', PINK)}")
+    return lines
+
+
+def zug_superadmin_lines():
+    b = lambda t: fx(t, None, True)
+    c = lambda t: fx(t, PINK)
+    return [
+        b("🔐 SUPER ADMIN - every command of every bot"),
+        "Every command also works with a dot instead of the ! (for example .seen)",
+        b("🤖 [ChiefOper]") + " - users: " + _cmds("!usercmd-", "!texthelp", "!helpcww", "!globalhelp", "!netcafehelp"),
+        "   fun/text: " + _cmds("!slap", "!hug", "!cookie", "!greet", "!roast", "!compliment", "!joke", "!fact", "!bio", "!profile",
+                               "!mock", "!vapor", "!flip", "!reverse", "!rot13", "!morse", "!binary", "!decode"),
+        "   tools: " + _cmds("!rainbow", "!bold", "!underline", "!spoiler", "!calc", "!stats", "!unit", "!timezones",
+                            "!urlencode", "!urldecode", "!note", "!read", "!reminder") + " + TextLab (see !texthelp)",
+        "   " + b("admin:") + " " + _cmds("!uselink on/off", "!onlyadm-", "!pm <target> <msg>", "!passmsg", "!functionalmodeon",
+                                         "!functionalmodeoff", "!animson", "!animsoff"),
+        b("📩 [MrLogger]") + " - " + _cmds("!seen <nick>", "!tell <nick> <msg>") + "   " + b("admin:") + " " + c("!alluser #channel"),
+        b("▶️ [Youtube]") + " - " + c("!yt <search>"),
+        b("🧚 [Magical-Fairy]") + " (#global, #NetCafe) - " + _cmds("!catch", "!grab", "!top", "!mystars"),
+        "   " + b("admin:") + " " + _cmds("!stargame on/off [#channel]", "!fminmin <min>", "!fmaxmin <min>", "!fcsec <sec>"),
+        b("🧩 DrSudoku") + " (#Games, #global) - " + _cmds("!sudoku", "!easy", "!medium", "!hard", "!expert", "!master", "!extreme",
+                                                          "!fill", "!su", "!spts", "!notation", "!faqsudoku", "!sgiveup"),
+        "   " + b("admin:") + " " + _cmds("!setnotation <link>") + " and in PM " + _cmds("!call #channel", "!part #channel"),
+        b("🛒 Zugzwang") + " (#NetCafe) - " + _cmds("!shop", "!shop<number>", "!bruno", "!coco", "!mimi", "!castle", "!crown",
+                                                  "!pookie", "!bike", "!setgreet", "!greetme", "!whoisrich", "!balance"),
+        "   " + b("admin:") + " " + _cmds("!grantdollar <user> <amount>", "!shop<number> <user>") + "   " + b("Starboy only:") + " " + c("!superadmincmd"),
+    ]
+
+
+class Zugzwang(IRCBot):
+    def __init__(self):
+        super().__init__("Zugzwang", "Zugzwang", channels=list(ALL_BOT_CHANNELS), send_delay=0.4)
+        self.nickserv_pass = PA_NICKSERV_PASS
+        self.sessions = {}                 # nick_lower -> {"nick", "start", "awarded"} for people in #NetCafe now
+        self.lock = threading.Lock()
+        self.in_netcafe = False
+        self._cooldowns = {}
+        self._started = False
+        self._start_lock = threading.Lock()
+
+    # ---------------- helpers ----------------
+    @staticmethod
+    def _excluded(nick):
+        return nick.lower() in ZUG_EXCLUDED
+
+    @staticmethod
+    def _bold(text):
+        return fx(text, None, True)
+
+    def _say(self, target, text):
+        self.privmsg(target, text)
+
+    def _cooldown_ok(self, nick):
+        now = time.monotonic()
+        key = nick.lower()
+        if now - self._cooldowns.get(key, 0.0) < ZUG_COMMAND_COOLDOWN:
+            return False
+        self._cooldowns[key] = now
+        if len(self._cooldowns) > 500:
+            self._cooldowns = {k: v for k, v in self._cooldowns.items() if now - v < 60}
+        return True
+
+    def _announce_earn(self, nick, amount):
+        amount_text = f"{amount:,}"
+        self._say(
+            ZUG_CHANNEL,
+            f"{self._bold(nick)} earns 💲{fx(amount_text, GREEN, True)}💸! Use {fx('!shop', PINK)} or "
+            f"{fx('!shop list', PINK)} to view available items and make a purchase.",
+        )
+
+    # ---------------- background work ----------------
+    def start_background(self):
+        """Open the database and start the 10-minute money clock (once)."""
+        with self._start_lock:
+            if self._started:
+                return
+            self._started = True
+        try:
+            zugzwang_store.init_store()
+            zugzwang_store.prune(ZUG_PRUNE_DAYS)
+        except Exception as exc:
+            print(f"[{self.nickname}] Store start-up problem: {exc}")
+        threading.Thread(target=self._tick_loop, daemon=True).start()
+
+    def _tick_loop(self):
+        last_prune = time.time()
+        while True:
+            time.sleep(15)
+            try:
+                self._tick()
+                if time.time() - last_prune > 3600:
+                    last_prune = time.time()
+                    removed = zugzwang_store.prune(ZUG_PRUNE_DAYS)
+                    if removed:
+                        print(f"[{self.nickname}] Removed {removed} user(s) not seen for {ZUG_PRUNE_DAYS} days.")
+            except Exception as exc:
+                print(f"[{self.nickname}] Tick error: {type(exc).__name__}: {exc}")
+
+    def _tick(self):
+        """Pay $1,000 for every full 10 minutes a person has stayed in #NetCafe without leaving."""
+        if not (self.running and self._registered and self.in_netcafe):
+            return
+        now = time.monotonic()
+        due = []
+        with self.lock:
+            for sess in self.sessions.values():
+                periods = int((now - sess["start"]) // ZUG_EARN_SECONDS)
+                new = periods - sess["awarded"]
+                if new > 0:
+                    sess["awarded"] = periods
+                    due.append((sess["nick"], new))
+        for nick, count in due:
+            amount = ZUG_EARN_AMOUNT * count
+            try:
+                zugzwang_store.add_balance(nick, amount)
+            except Exception as exc:
+                print(f"[{self.nickname}] Could not pay {nick}: {exc}")
+                continue
+            self._announce_earn(nick, amount)
+
+    # ---------------- presence in #NetCafe ----------------
+    def _start_session(self, nick, start=None):
+        with self.lock:
+            key = nick.lower()
+            if key not in self.sessions:
+                self.sessions[key] = {"nick": nick, "start": start or time.monotonic(), "awarded": 0}
+
+    def _end_session(self, nick):
+        with self.lock:
+            removed = self.sessions.pop(nick.lower(), None)
+        if removed:
+            try:
+                zugzwang_store.touch(nick)
+            except Exception:
+                pass
+
+    def _on_join(self, nick):
+        if self._excluded(nick) or nick.lower() == self.nickname.lower():
+            return
+        try:
+            created = zugzwang_store.create_user(nick, ZUG_FIRST_JOIN_BONUS)
+            zugzwang_store.touch(nick)
+        except Exception as exc:
+            print(f"[{self.nickname}] Store error on join: {exc}")
+            return
+        self._start_session(nick)
+        if created:
+            self._announce_earn(nick, ZUG_FIRST_JOIN_BONUS)
+        else:
+            self._show_greet(nick)
+
+    def _on_names(self, names):
+        """People already inside when the bot arrives: start their clock, give new ones the starter money quietly."""
+        for entry in names:
+            nick = entry.lstrip("@+%&~")
+            if not nick or self._excluded(nick) or nick.lower() == self.nickname.lower():
+                continue
+            try:
+                zugzwang_store.create_user(nick, ZUG_FIRST_JOIN_BONUS)
+                zugzwang_store.touch(nick)
+            except Exception as exc:
+                print(f"[{self.nickname}] Store error on names: {exc}")
+                continue
+            self._start_session(nick)
+
+    def _on_nick_change(self, old, new):
+        with self.lock:
+            session = self.sessions.pop(old.lower(), None)
+        if session is None:
+            return
+        if self._excluded(new):
+            return
+        try:
+            zugzwang_store.rename_user(old, new)
+        except Exception:
+            pass
+        with self.lock:
+            self.sessions[new.lower()] = {"nick": new, "start": session["start"], "awarded": session["awarded"]}
+
+    def _show_greet(self, nick):
+        try:
+            if zugzwang_store.owns(nick, "greet"):
+                greet = zugzwang_store.get_greet(nick)
+                if greet:
+                    self._say(ZUG_CHANNEL, fx(f"✨ {greet}", PINK, True))
+                    return True
+        except Exception as exc:
+            print(f"[{self.nickname}] Greeting error: {exc}")
+        return False
+
+    # ---------------- IRC events ----------------
+    def handle_message(self, line):
+        parts = line.split(' ')
+        if len(parts) < 2:
+            return
+        chan_key = ZUG_CHANNEL.lower()
+
+        if parts[1] == "001":
+            self.in_netcafe = False
+            with self.lock:
+                self.sessions.clear()          # the name list below restarts everyone's clock
+            return
+
+        sender = parts[0].split('!')[0].lstrip(':')
+
+        if parts[1] == "JOIN" and len(parts) > 2:
+            if parts[2].lstrip(':').lower() == chan_key:
+                if sender.lower() == self.nickname.lower():
+                    self.in_netcafe = True
+                else:
+                    self._on_join(sender)
+            return
+
+        if parts[1] == "353" and len(parts) >= 6:
+            if parts[4].lower() == chan_key:
+                self._on_names(" ".join(parts[5:]).lstrip(':').split())
+            return
+
+        if parts[1] == "PART" and len(parts) > 2:
+            if parts[2].lstrip(':').lower() == chan_key:
+                if sender.lower() == self.nickname.lower():
+                    self.in_netcafe = False
+                else:
+                    self._end_session(sender)
+            return
+
+        if parts[1] == "QUIT":
+            self._end_session(sender)
+            return
+
+        if parts[1] == "KICK" and len(parts) > 3:
+            if parts[2].lower() == chan_key:
+                if parts[3].lower() == self.nickname.lower():
+                    self.in_netcafe = False
+                else:
+                    self._end_session(parts[3])
+            return
+
+        if parts[1] == "NICK" and len(parts) > 2:
+            self._on_nick_change(sender, parts[2].lstrip(':'))
+            return
+
+        if parts[1] != "PRIVMSG" or len(parts) < 4:
+            return
+
+        target = parts[2]
+        message = " ".join(parts[3:])
+        if message.startswith(':'):
+            message = message[1:]
+        message = norm_cmd(message.strip())
+        if not message or message[0] != "!":
+            return
+        if self._excluded(sender):
+            return                               # bots get no features
+
+        in_pm = target.lower() == self.nickname.lower()
+        if not in_pm and target.lower() != chan_key:
+            return                               # works in #NetCafe only
+        reply_to = sender if in_pm else target
+        try:
+            self._handle_command(sender, reply_to, message, in_pm)
+        except Exception as exc:
+            print(f"[{self.nickname}] Command error: {type(exc).__name__}: {exc}")
+
+    # ---------------- commands ----------------
+    def _handle_command(self, sender, reply_to, message, in_pm):
+        words = message.split()
+        cmd = words[0].lower()
+        args = words[1:]
+        is_admin = sender.lower() in ADMIN_NICKS
+        shop_match = re.match(r"^!shop(\d*)$", cmd)
+
+        # ----- private messages: admins only -----
+        if in_pm:
+            if not is_admin:
+                return
+            if cmd == "!grantdollar":
+                self._cmd_grant(sender, reply_to, args)
+            elif shop_match and shop_match.group(1) or (cmd == "!shop" and args and args[0].isdigit()):
+                self._cmd_shop_buy(sender, reply_to, cmd, args, is_admin)
+            elif cmd == "!superadmincmd":
+                self._cmd_superadmin(sender)
+            return
+
+        # ----- channel commands -----
+        if cmd == "!superadmincmd":
+            self._cmd_superadmin(sender)
+            return
+        if not self._cooldown_ok(sender):
+            return
+
+        if shop_match:
+            number = shop_match.group(1)
+            if not number and (not args or args[0].lower() == "list"):
+                for shop_line in zug_shop_lines():
+                    self._say(reply_to, shop_line)
+            elif number or (args and args[0].isdigit()):
+                self._cmd_shop_buy(sender, reply_to, cmd, args, is_admin)
+            else:
+                self._say(reply_to, f"Use {fx('!shop', PINK)} to see the shop or {fx('!shop<number>', PINK)} to buy")
+        elif cmd in ZUG_ITEM_COMMANDS:
+            self._cmd_item(sender, reply_to, ZUG_ITEM_COMMANDS[cmd])
+        elif cmd == "!setgreet":
+            self._cmd_setgreet(sender, reply_to, message)
+        elif cmd == "!greetme":
+            self._cmd_greetme(sender, reply_to)
+        elif cmd == "!whoisrich":
+            self._cmd_whoisrich(reply_to)
+        elif cmd in ("!balance", "!bal"):
+            self._cmd_balance(sender, reply_to)
+        elif cmd == "!grantdollar" and is_admin:
+            self._cmd_grant(sender, reply_to, args)
+
+    def _cmd_shop_buy(self, sender, reply_to, cmd, args, is_admin):
+        number_text = cmd[len("!shop"):]
+        rest = list(args)
+        if not number_text:
+            number_text = rest.pop(0)
+        try:
+            item = ZUG_ITEMS[int(number_text)]
+        except (ValueError, KeyError):
+            self._say(reply_to, fx("❌ No such item. Use !shop to see the numbers (1-8).", RED, True))
+            return
+        price_text = f"{item['price']:,}"
+        label = f"{item['emoji']} {item['name']}"
+
+        # admin gift: !shop<number> <username> - works whether or not they can afford it
+        if rest:
+            if not is_admin:
+                self._say(reply_to, fx("❌ Only admins can buy for someone else.", RED, True))
+                return
+            buyer = rest[0]
+            if self._excluded(buyer):
+                self._say(reply_to, fx(f"❌ {buyer} cannot use the shop.", RED, True))
+                return
+            status, balance = zugzwang_store.buy(buyer, item["key"], item["price"], free=True)
+            if status == "owned":
+                self._say(reply_to, fx(f"ℹ️ {buyer} already owns {label}.", BLUE, True))
+            else:
+                self._say(reply_to, fx(f"🎁 {sender} gave {label} to {buyer}!", GREEN, True))
+            return
+
+        status, balance = zugzwang_store.buy(sender, item["key"], item["price"])
+        balance_text = f"{balance:,}"
+        if status == "ok":
+            self._say(reply_to, fx(f"🎉 {sender} bought {label} for 💲{price_text}! 💰 Balance: 💲{balance_text}", GREEN, True))
+            if item["key"] == "greet":
+                self._say(reply_to, f"✨ Set your greeting with {fx('!setgreet <text>', PINK)}")
+        elif status == "owned":
+            self._say(reply_to, fx(f"ℹ️ {sender}, you already own {label}.", BLUE, True))
+        else:
+            missing = f"{item['price'] - balance:,}"
+            self._say(reply_to, fx(f"❌ {sender}, not enough money for {label}. You have 💲{balance_text} and need 💲{missing} more.", RED, True))
+
+    def _cmd_item(self, sender, reply_to, key):
+        item = ZUG_ITEM_BY_KEY[key]
+        if not zugzwang_store.owns(sender, key):
+            self._say(reply_to, fx(f"🔒 {sender}, you don't own {item['emoji']} {item['name']} yet. Use !shop to buy it.", RED, True))
+            return
+        if key == "pookie":
+            self._say(reply_to, fx(f"🎀 {sender} looks adorable in little bow! 💕", RED, True))
+            return
+        line = random.choice(ZUG_REPLIES[key]).replace("{user}", sender)
+        self._say(reply_to, fx(line, BLUE, True))
+
+    def _cmd_setgreet(self, sender, reply_to, message):
+        if not zugzwang_store.owns(sender, "greet"):
+            self._say(reply_to, fx(f"🔒 {sender}, buy ✨ Custom Greet first with !shop4", RED, True))
+            return
+        text = message.split(maxsplit=1)[1] if len(message.split(maxsplit=1)) > 1 else ""
+        text = re.sub(r"[\x00-\x1f]", "", text).strip()[:150]
+        if not text:
+            self._say(reply_to, f"Use: {fx('!setgreet <your greeting>', PINK)}")
+            return
+        zugzwang_store.set_greet(sender, text)
+        self._say(reply_to, fx("✨ Greeting saved! Use !greetme to see it.", BLUE, True))
+
+    def _cmd_greetme(self, sender, reply_to):
+        if not zugzwang_store.owns(sender, "greet"):
+            self._say(reply_to, fx(f"🔒 {sender}, buy ✨ Custom Greet first with !shop4", RED, True))
+            return
+        if not self._show_greet(sender):
+            self._say(reply_to, f"Set your greeting first: {fx('!setgreet <your greeting>', PINK)}")
+
+    def _cmd_whoisrich(self, reply_to):
+        rows = zugzwang_store.richest(10)
+        rows = [r for r in rows if not self._excluded(r["nick"])]
+        if not rows:
+            self._say(reply_to, "Nobody has any money yet.")
+            return
+        entries = []
+        for row in rows:
+            amount_text = f"{row['balance']:,}"
+            entries.append(f"{self._bold(row['nick'])}-💲{fx(amount_text, GREEN, True)}💸")
+        line = ""
+        for entry in entries:
+            piece = entry if not line else f" | {entry}"
+            if len((line + piece).encode("utf-8")) > 380:
+                self._say(reply_to, line)
+                line = entry
+            else:
+                line += piece
+        if line:
+            self._say(reply_to, line)
+        self._say(reply_to, f"🪙 {self._bold(rows[0]['nick'])} is the {fx('richest', YELLOW, True)}! 💰")
+
+    def _cmd_balance(self, sender, reply_to):
+        user = zugzwang_store.get_user(sender)
+        balance = user["balance"] if user else 0
+        owned = zugzwang_store.owned_items(sender)
+        amount_text = f"{balance:,}"
+        line = f"💰 {self._bold(sender)} has 💲{fx(amount_text, GREEN, True)}💸"
+        if owned:
+            names = ", ".join(f"{i['emoji']} {i['name']}" for i in ZUG_ITEMS.values() if i["key"] in owned)
+            line += f" | Owns: {names}"
+        self._say(reply_to, line)
+
+    def _cmd_grant(self, sender, reply_to, args):
+        if sender.lower() not in ADMIN_NICKS:
+            return
+        if len(args) != 2 or not args[1].isdigit() or int(args[1]) <= 0:
+            self._say(reply_to, f"Use: {fx('!grantdollar <username> <amount>', PINK)}")
+            return
+        target_nick, amount = args[0], int(args[1])
+        if amount > 1_000_000_000:
+            self._say(reply_to, "That is too much. The most is 1,000,000,000 at a time.")
+            return
+        if self._excluded(target_nick):
+            self._say(reply_to, fx(f"❌ {target_nick} cannot receive money.", RED, True))
+            return
+        balance = zugzwang_store.add_balance(target_nick, amount)
+        amount_text, balance_text = f"{amount:,}", f"{balance:,}"
+        self._say(reply_to, fx(f"💸 {sender} granted 💲{amount_text} to {target_nick}! New balance: 💲{balance_text}", GREEN, True))
+
+    def _cmd_superadmin(self, sender):
+        if sender.lower() != "starboy":
+            return
+        for admin_line in zug_superadmin_lines():
+            self._say(sender, admin_line)       # always sent privately to Starboy
 
 
 # ============================================================
@@ -2137,7 +2828,7 @@ _bots_lock = threading.Lock()
 
 def start_bots():
     """
-    Starts all five IRC bots as background daemon threads, staggering
+    Starts all six IRC bots as background daemon threads, staggering
     their connections so they don't hit the server all at once.
     Idempotent - calling this more than once in the same process is a no-op.
     """
@@ -2171,6 +2862,14 @@ def start_bots():
             threading.Thread(target=fairy_bot.run_forever, daemon=True).start()
 
         threading.Thread(target=start_fairy, daemon=True).start()
+
+        def start_zugzwang():
+            time.sleep(30)
+            zug_bot = Zugzwang()
+            zug_bot.start_background()
+            threading.Thread(target=zug_bot.run_forever, daemon=True).start()
+
+        threading.Thread(target=start_zugzwang, daemon=True).start()
 
         def start_sudoku():
             time.sleep(25)
