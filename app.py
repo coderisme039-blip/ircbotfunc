@@ -1661,14 +1661,15 @@ class ChiefOper(IRCBot):
 # BOT 2: MRLOGGER
 # ------------------------------------------------------------
 # - Remembers the last thing each person said in every channel it is in (!seen).
-# - #NetCafe is kept separate: !seen inside #NetCafe only shows #NetCafe.
+# - !seen inside #NetCafe shows all channels except #ChatWithWorld.
 # - #chatindian is silent: it is logged quietly, but no command works there and
 #   no mail or message is ever sent there.
 # - Message logs keep a rolling 15 days (older entries are deleted as time passes).
 # ============================================================
 class MrLogger(IRCBot):
     SILENT_CHANNELS = ("#chatindian",)     # logged quietly, never answered
-    ISOLATED_CHANNELS = ("#netcafe",)      # !seen there only shows that same channel
+    ISOLATED_CHANNELS = ("#netcafe",)      # !seen there hides #ChatWithWorld
+    NETCAFE_HIDDEN_CHANNELS = ("#chatwithworld",)   # never shown by !seen in #NetCafe
     RETENTION_DAYS = 15                    # rolling window for the message logs
     JOIN_WINDOW_DAYS = 30                  # join list kept for !alluser (tiny)
     MAX_MAIL_PER_PERSON = 20
@@ -1821,9 +1822,9 @@ class MrLogger(IRCBot):
         query = query_text.lower()
         in_netcafe = asked_in.lower() in self.ISOLATED_CHANNELS
         if in_netcafe:
-            # #NetCafe stays separate: only what was said in #NetCafe is shown there
-            entry = self.data["chanlogs"].get(asked_in.lower(), {}).get(query)
-            entries = [entry] if entry else []
+            # In #NetCafe: show every channel MrLogger is in, except #ChatWithWorld
+            entries = [users[query] for chan, users in self.data["chanlogs"].items()
+                       if chan not in self.NETCAFE_HIDDEN_CHANNELS and query in users]
         else:
             entries = [users[query] for users in self.data["chanlogs"].values() if query in users]
             if not entries and query in self.data["logs"]:
@@ -1832,7 +1833,7 @@ class MrLogger(IRCBot):
 
         if not entries:
             if in_netcafe:
-                self.privmsg(reply_to, f"🔍 I have no record of {fx(query_text, None, True)} in {asked_in}")
+                self.privmsg(reply_to, f"🔍 I have no record of {fx(query_text, None, True)}")
             else:
                 self.privmsg(reply_to, f"🔍 I have no record of {fx(query_text, None, True)}")
             return
