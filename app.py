@@ -1,3 +1,4 @@
+import queue
 import socket
 import ssl
 import threading
@@ -56,7 +57,7 @@ FAIRY_UNCATCHABLE_CHANCE = float(os.environ.get("FAIRY_UNCATCHABLE_CHANCE", "0.1
 FAIRY_LEADERBOARD_SIZE = 10
 FAIRY_REWARD = 1                      # stars per successful catch
 FAIRY_NOTICE_COOLDOWN = 10            # seconds between "no star"/"protected star" replies (anti-spam)
-FAIRY_CMD_COOLDOWN = 5                # seconds per user between !top / !mystars
+FAIRY_CMD_COOLDOWN = 5                # seconds per user between !topstar / !mystars / !starstats
 FAIRY_STAR = "🌟"                      # the official reward emoji
 
 # Nicks allowed to use the admin commands of MrLogger (!alluser) and MagicalFairy
@@ -143,12 +144,21 @@ def run_http_server():
 #     huge delay after one bad connection)
 # ============================================================
 class IRCBot:
+    """
+    One IRC connection. Everything the bot says goes into an outgoing queue that only the
+    connection thread writes to the socket, paced a little between lines. That keeps the
+    TLS stream single-writer (animation, timer and game threads never touch the socket) and
+    stops long answers or effects from tripping the server's flood limit.
+    """
+    JOIN_GRACE_SECONDS = 6      # ignore chat lines this long after joining a channel (history replay)
+    STALE_SECONDS = 5           # a tagged line older than the connection by this much is a replay
+
     def __init__(self, nickname, realname, channels=None, send_delay=0.3):
         self.nickname = nickname
         self.realname = realname
         self.admin = DEFAULT_ADMIN
         self.channels = channels if channels is not None else list(CHANNELS)
-        self.send_delay = send_delay  # per-message throttle to avoid Excess Flood
+        self.send_delay = send_delay  # minimum gap between two lines we send (at least 0.5s is used)
         self.only_admin_mode = False
         self.functional_mode = True
         self.animations_enabled = True
@@ -157,9 +167,17 @@ class IRCBot:
         self._registered = False
         self._cap_ended = False
         self.nickserv_pass = NICKSERV_PASS   # a bot can override this with its own password
+        self._outbox = queue.Queue(maxsize=600)
+        self._next_send_at = 0.0
+        self._generation = 0
+        self._connected_at = 0.0
+        self._clock_skew = 0.0
+        self._join_grace = {}
+        self._server_caps = set()
 
     # ---------------- low level I/O ----------------
-    def send(self, msg):
+    def _send_now(self, msg):
+        """Write one line immediately. Only the connection thread calls this."""
         if self.irc is None:
             return
         try:
@@ -169,12 +187,38 @@ class IRCBot:
             print(f"[{self.nickname}] Send error: {e}")
             self.running = False
 
+    def send(self, msg):
+        """Queue a line to be sent (safe to call from any thread)."""
+        if self.irc is None or not self.running:
+            return
+        try:
+            self._outbox.put_nowait(msg)
+        except queue.Full:
+            print(f"[{self.nickname}] Outgoing queue full - dropped: {msg[:60]}")
+
     def privmsg(self, target, msg):
         if not msg:
             return
         self.send(f"PRIVMSG {target} :{msg}")
-        if self.send_delay:
-            time.sleep(self.send_delay)
+
+    def _flush_outbox(self):
+        """Send at most one queued line, no faster than one per send_delay."""
+        now = time.monotonic()
+        if now < self._next_send_at:
+            return
+        try:
+            msg = self._outbox.get_nowait()
+        except queue.Empty:
+            return
+        self._send_now(msg)
+        self._next_send_at = time.monotonic() + max(self.send_delay or 0, 0.5)
+
+    def _clear_outbox(self):
+        while True:
+            try:
+                self._outbox.get_nowait()
+            except queue.Empty:
+                return
 
     def is_admin(self, prefix):
         nick = prefix.split('!')[0].lstrip(':')
@@ -183,6 +227,8 @@ class IRCBot:
     # ---------------- connection lifecycle ----------------
     def _create_socket(self):
         raw_socket = socket.create_connection((SERVER, PORT), timeout=30)
+        if os.environ.get("IRC_SSL", "1") == "0":      # plain connection (used for local testing)
+            return raw_socket
         context = ssl.create_default_context()
         # Some IRC networks (hybridirc included) drop connections abruptly
         # instead of sending a proper TLS close_notify. Without this option,
@@ -195,56 +241,119 @@ class IRCBot:
         wrapped = context.wrap_socket(raw_socket, server_hostname=SERVER)
         return wrapped
 
-    def idle_prevention(self):
-        while self.running:
-            time.sleep(180)
-            if self.running:
-                self.send(f"PING :{SERVER}")
+    def idle_prevention(self, generation):
+        while self.running and self._generation == generation:
+            for _ in range(180):                     # sleep in small steps so old threads exit quickly
+                if not self.running or self._generation != generation:
+                    return
+                time.sleep(1)
+            self.send(f"PING :{SERVER}")
+
+    @staticmethod
+    def _split_tags(line):
+        """IRCv3 message tags: '@time=...;x=y :nick PRIVMSG ...' -> ({'time': ...}, ':nick PRIVMSG ...')."""
+        if not line.startswith("@"):
+            return {}, line
+        tag_part, _, rest = line.partition(" ")
+        tags = {}
+        for item in tag_part[1:].split(";"):
+            key, _, value = item.partition("=")
+            tags[key] = value
+        return tags, rest
+
+    @staticmethod
+    def _tag_time(tags):
+        value = tags.get("time")
+        if not value:
+            return None
+        try:
+            return datetime.strptime(value.replace("Z", "")[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return None
+
+    def _is_replay(self, parts, tags):
+        """
+        True for chat lines that are history the server plays back after we (re)join,
+        so a reconnect never runs old commands again.
+        """
+        if len(parts) < 2 or parts[1] not in ("PRIVMSG", "NOTICE", "JOIN", "PART", "QUIT", "NICK", "KICK"):
+            return False
+        sent_at = self._tag_time(tags)
+        if sent_at is not None and sent_at - self._clock_skew < self._connected_at - self.STALE_SECONDS:
+            return True
+        if parts[1] in ("PRIVMSG", "NOTICE") and len(parts) > 2:
+            until = self._join_grace.get(parts[2].lower())
+            if until is not None and time.monotonic() < until:
+                return True
+        return False
 
     def connect_once(self):
         print(f"[{self.nickname}] Connecting to {SERVER}:{PORT} (SSL)...")
         self.running = True
         self._registered = False
         self._cap_ended = False
+        self._server_caps = set()
+        self._join_grace = {}
+        self._clock_skew = 0.0
+        self._clear_outbox()                 # nothing queued before a disconnect is sent after it
+        self._next_send_at = 0.0
+        self._generation += 1
+        generation = self._generation
+        self._connected_at = time.time()
 
         self.irc = self._create_socket()
-        self.irc.settimeout(300)  # detect dead/silent connections
+        self.irc.settimeout(0.1)             # short, so the loop can also send queued lines
         print(f"[{self.nickname}] TLS connection established.")
 
         # IRCv3 capability negotiation begins immediately upon socket creation
-        self.send("CAP LS 302")
-        self.send(f"NICK {self.nickname}")
-        self.send(f"USER {self.nickname} 0 * :{self.realname}")
+        self._send_now("CAP LS 302")
+        self._send_now(f"NICK {self.nickname}")
+        self._send_now(f"USER {self.nickname} 0 * :{self.realname}")
 
-        # Check for activity (re-added to maintain structure)
-        threading.Thread(target=self.idle_prevention, daemon=True).start()
+        threading.Thread(target=self.idle_prevention, args=(generation,), daemon=True).start()
 
         buffer = ""
+        last_data = time.monotonic()
         while self.running:
             try:
                 data = self.irc.recv(4096)
             except socket.timeout:
-                print(f"[{self.nickname}] No data in 300s - assuming dead connection.")
-                break
+                data = None
             except Exception as e:
                 print(f"[{self.nickname}] recv() error: {type(e).__name__}: {e}")
                 break
 
-            if not data:
+            if data is None:
+                if time.monotonic() - last_data > 300:
+                    print(f"[{self.nickname}] No data in 300s - assuming dead connection.")
+                    break
+            elif not data:
                 print(f"[{self.nickname}] Connection closed by remote host.")
                 break
+            else:
+                last_data = time.monotonic()
+                buffer += data.decode("utf-8", errors="replace")
+                while "\r\n" in buffer:
+                    raw_line, buffer = buffer.split("\r\n", 1)
+                    if not raw_line:
+                        continue
+                    print(f"[{self.nickname}] <<< {raw_line}")
+                    tags, line = self._split_tags(raw_line)
+                    parts = line.split(' ')
+                    if len(parts) > 1 and parts[1] == "001":
+                        sent_at = self._tag_time(tags)
+                        if sent_at is not None:
+                            self._clock_skew = sent_at - time.time()     # server clock vs ours
+                    self._track_join(parts)
+                    self._handle_protocol_line(line)
+                    if self._is_replay(parts, tags):
+                        continue
+                    try:
+                        self.handle_message(line)
+                    except Exception as err:
+                        print(f"[{self.nickname}] Exception in handle_message: {err}")
 
-            buffer += data.decode("utf-8", errors="replace")
-            while "\r\n" in buffer:
-                line, buffer = buffer.split("\r\n", 1)
-                if not line:
-                    continue
-                print(f"[{self.nickname}] <<< {line}")
-                self._handle_protocol_line(line)
-                try:
-                    self.handle_message(line)
-                except Exception as err:
-                    print(f"[{self.nickname}] Exception in handle_message: {err}")
+            self._flush_outbox()
 
         self.running = False
         try:
@@ -253,22 +362,45 @@ class IRCBot:
         except Exception:
             pass
 
+    def _track_join(self, parts):
+        """After we join a channel, ignore its chat lines for a few seconds (server history playback)."""
+        if len(parts) < 3:
+            return
+        if parts[1] == "JOIN":
+            nick = parts[0].split('!')[0].lstrip(':')
+            if nick.lower() == self.nickname.lower():
+                self._join_grace[parts[2].lstrip(':').lower()] = time.monotonic() + self.JOIN_GRACE_SECONDS
+        elif parts[1] == "366" and len(parts) > 3:      # end of the names list
+            self._join_grace[parts[3].lower()] = time.monotonic() + self.JOIN_GRACE_SECONDS
+
     def _handle_protocol_line(self, line):
         parts = line.split(' ')
 
         # PING keepalive - reply with the exact same payload
         if line.startswith("PING"):
             payload = line[5:] if len(line) > 5 else ""
-            self.send(f"PONG {payload}")
+            self._send_now(f"PONG {payload}")
             return
 
         if len(parts) < 2:
             return
 
-        # Close capability negotiation as soon as the server answers CAP LS
+        # Capability negotiation: ask for server-time (it lets us recognise replayed history), then finish.
         if parts[1] == "CAP" and not self._cap_ended:
-            self.send("CAP END")
-            self._cap_ended = True
+            sub = parts[3].upper() if len(parts) > 3 else ""
+            if sub == "LS":
+                more = len(parts) > 4 and parts[4] == "*"
+                caps_text = " ".join(parts[5:] if more else parts[4:]).lstrip(":")
+                self._server_caps.update(c.split("=")[0] for c in caps_text.split())
+                if not more:
+                    if "server-time" in self._server_caps:
+                        self._send_now("CAP REQ :server-time")
+                    else:
+                        self._send_now("CAP END")
+                        self._cap_ended = True
+            else:                                   # ACK / NAK / anything else: we are done negotiating
+                self._send_now("CAP END")
+                self._cap_ended = True
             return
 
         # Welcome numeric -> registration complete
@@ -276,16 +408,13 @@ class IRCBot:
             self._registered = True
             print(f"[{self.nickname}] Registered with IRC server.")
             # Declare the client as a bot
-            self.send(f"MODE {self.nickname} +B")
+            self._send_now(f"MODE {self.nickname} +B")
             # Optional NickServ auth - only fires if a password is configured.
-            # This deployment is unregistered, so NICKSERV_PASS stays empty
-            # and this whole block is skipped.
             if self.nickserv_pass:
-                self.send(f"PRIVMSG NickServ :IDENTIFY {self.nickserv_pass}")
+                self._send_now(f"PRIVMSG NickServ :IDENTIFY {self.nickserv_pass}")
                 time.sleep(1)
             for chan in self.channels:
                 self.send(f"JOIN {chan}")
-                time.sleep(0.5)
             return
 
     def handle_message(self, line):
@@ -799,6 +928,55 @@ class TextLab:
     TRANSFORM_STYLES = FONT_STYLES + ("glitch", "zalgo-low", "zalgo-medium", "zalgo-high")
 
 
+# ---------------- safe calculator for !calc ----------------
+import ast
+import operator
+
+_CALC_OPS = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow,
+}
+_CALC_FUNCS = {
+    "sqrt": math.sqrt, "sin": math.sin, "cos": math.cos, "tan": math.tan, "log": math.log, "log10": math.log10,
+    "abs": abs, "round": round, "floor": math.floor, "ceil": math.ceil, "pow": pow, "factorial": math.factorial,
+}
+_CALC_NAMES = {"pi": math.pi, "e": math.e}
+
+
+def safe_calc(expression):
+    """Evaluate plain arithmetic (+ - * / // % ** ^, brackets, pi, e, sqrt, sin, cos, tan, log, abs, round...)."""
+    expression = expression.strip().replace("^", "**")
+    if len(expression) > 120:
+        raise ValueError("expression is too long")
+
+    def ev(node):
+        if isinstance(node, ast.Expression):
+            return ev(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, ast.Name) and node.id.lower() in _CALC_NAMES:
+            return _CALC_NAMES[node.id.lower()]
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            value = ev(node.operand)
+            return value if isinstance(node.op, ast.UAdd) else -value
+        if isinstance(node, ast.BinOp) and type(node.op) in _CALC_OPS:
+            left, right = ev(node.left), ev(node.right)
+            if isinstance(node.op, ast.Pow) and abs(right) > 1000:
+                raise ValueError("that power is too large")
+            return _CALC_OPS[type(node.op)](left, right)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id.lower() in _CALC_FUNCS and not node.keywords:
+            args = [ev(a) for a in node.args]
+            if node.func.id.lower() == "factorial" and (not args or args[0] > 500):
+                raise ValueError("that number is too large")
+            return _CALC_FUNCS[node.func.id.lower()](*args)
+        raise ValueError("only normal arithmetic is allowed")
+
+    result = ev(ast.parse(expression, mode="eval"))
+    if isinstance(result, float) and result.is_integer() and abs(result) < 1e15:
+        return int(result)
+    return round(result, 10) if isinstance(result, float) else result
+
+
 # ---------------- ChiefOper help screens (pink commands, bold headings) ----------------
 def _cmds(*names):
     return " · ".join(fx(n, PINK) for n in names)
@@ -897,12 +1075,13 @@ def netcafe_rules_lines():
 
 
 def netcafe_welcome_lines(nick):
+    excited = fx("We're excited to have you here!", BLUE)
+    rules = fx("rules & help", None, True)
+    explore = fx("explore commands", None, True)
     return [
-        f"👋 {fx('Welcome', BLUE)}, {nick}, to #{fx('netcafe', None, True)}",
-        fx("We're glad to have you here! 🎉", BLUE),
-        f"📜 Type {fx('!netcafehelp', PINK)} to view the rules and get help.",
-        f"🤖 Type {fx('!usercmd-', PINK)} to explore all the commands and features I offer.",
-        fx("Enjoy your stay and have fun! ❤️", RED, True),
+        f"👋 {fx('Welcome', BLUE)}, {nick}, to #netcafe ! 🎉 {excited} "
+        f"📜 Type {fx('!netcafehelp', PINK)} for {rules}. "
+        f"🤖 Type {fx('!usercmd-', PINK)} to {explore}. Enjoy your stay! ✨"
     ]
 
 
@@ -1209,17 +1388,10 @@ class ChiefOper(IRCBot):
 
         elif cmd == "!calc":
             if text_arg:
-                allowed = set("0123456789+-*/().^% eEpiPI,")
-                if set(text_arg).issubset(allowed):
-                    try:
-                        clean_math = text_arg.replace('^', '**').replace('pi', 'math.pi').replace('PI', 'math.pi').replace('e', 'math.e')
-                        safe_dict = {"math": math, "abs": abs, "round": round, "pow": pow, "sqrt": math.sqrt}
-                        res = eval(clean_math, {"__builtins__": None}, safe_dict)
-                        self.privmsg(target, f"🧮 Result: {res}")
-                    except Exception as e:
-                        self.privmsg(target, f"Calculation error: {e}")
-                else:
-                    self.privmsg(target, "Invalid math expression. Only standard arithmetic allowed.")
+                try:
+                    self.privmsg(target, f"🧮 Result: {safe_calc(text_arg)}")
+                except Exception as e:
+                    self.privmsg(target, f"Calculation error: {e}")
 
         elif cmd == "!stats":
             if text_arg:
@@ -1487,17 +1659,30 @@ class ChiefOper(IRCBot):
 
 # ============================================================
 # BOT 2: MRLOGGER
+# ------------------------------------------------------------
+# - Remembers the last thing each person said in every channel it is in (!seen).
+# - #NetCafe is kept separate: !seen inside #NetCafe only shows #NetCafe.
+# - #chatindian is silent: it is logged quietly, but no command works there and
+#   no mail or message is ever sent there.
+# - Message logs keep a rolling 15 days (older entries are deleted as time passes).
 # ============================================================
 class MrLogger(IRCBot):
+    SILENT_CHANNELS = ("#chatindian",)     # logged quietly, never answered
+    ISOLATED_CHANNELS = ("#netcafe",)      # !seen there only shows that same channel
+    RETENTION_DAYS = 15                    # rolling window for the message logs
+    JOIN_WINDOW_DAYS = 30                  # join list kept for !alluser (tiny)
+    MAX_MAIL_PER_PERSON = 20
+
     def __init__(self):
-        super().__init__("[MrLogger]", "MrLogger")
+        super().__init__("[MrLogger]", "MrLogger", channels=list(CHANNELS) + ["#chatindian"])
         self.nickserv_pass = PA_NICKSERV_PASS
         self.log_file = "Logger_data.json"
         self.lock = threading.Lock()
         self.data = self.load_data()
+        self._last_prune = 0.0
+        self._prune_old()
 
-    JOIN_WINDOW_DAYS = 30
-
+    # ---------------- data ----------------
     def load_data(self):
         with self.lock:
             data = {"logs": {}, "mailbox": {}}
@@ -1509,9 +1694,38 @@ class MrLogger(IRCBot):
                     data = {"logs": {}, "mailbox": {}}
             data.setdefault("logs", {})
             data.setdefault("mailbox", {})
-            data.setdefault("joins", {})   # {channel: {nick_lower: [nick, last_seen_epoch]}}
-            data.setdefault("chanlogs", {})  # {channel: {nick_lower: {"time", "phrase", "channel"}}} for per-channel !seen
+            data.setdefault("joins", {})     # {channel: {nick_lower: [nick, last_seen_epoch]}}
+            data.setdefault("chanlogs", {})  # {channel: {nick_lower: {"time", "phrase", "channel"}}}
             return data
+
+    def save_data(self):
+        with self.lock:
+            try:
+                with open(self.log_file, 'w') as f:
+                    json.dump(self.data, f)
+            except Exception as e:
+                print(f"Error saving logs: {e}")
+
+    def _prune_old(self):
+        """Rolling retention: keep the last 15 days of messages, drop everything older."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=self.RETENTION_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+        for nick in list(self.data["logs"]):
+            if self.data["logs"][nick].get("time", "") < cutoff:
+                del self.data["logs"][nick]
+        for chan in list(self.data["chanlogs"]):
+            users = self.data["chanlogs"][chan]
+            for nick in list(users):
+                if users[nick].get("time", "") < cutoff:
+                    del users[nick]
+            if not users:
+                del self.data["chanlogs"][chan]
+        self._prune_joins()
+        self._last_prune = time.time()
+
+    def _maybe_prune(self):
+        if time.time() - self._last_prune > 3600:
+            self._prune_old()
+            self.save_data()
 
     def _note_presence(self, channel, nick):
         """Remember that `nick` was in `channel` just now (join, name list, or spoke)."""
@@ -1530,6 +1744,10 @@ class MrLogger(IRCBot):
             if not users:
                 del self.data["joins"][chan]
 
+    def _is_silent(self, channel):
+        return channel.lower() in self.SILENT_CHANNELS
+
+    # ---------------- !alluser ----------------
     def _handle_alluser(self, sender_nick, target, message):
         """!alluser #channel (admins only): nicks seen joining that channel in the last 30 days."""
         if sender_nick.lower() not in ADMIN_NICKS:
@@ -1558,33 +1776,98 @@ class MrLogger(IRCBot):
         if line:
             self.privmsg(reply_to, line)
 
-    def save_data(self):
-        with self.lock:
-            try:
-                with open(self.log_file, 'w') as f:
-                    json.dump(self.data, f)
-            except Exception as e:
-                print(f"Error saving logs: {e}")
-
+    # ---------------- mail (.tell) ----------------
     def check_mailbox(self, nick, target):
         nick_low = nick.lower()
-        if "mailbox" in self.data and nick_low in self.data["mailbox"]:
-            messages = self.data["mailbox"][nick_low]
-            for m in messages:
-                self.privmsg(target, f"✉️ {nick}, Message from {m['from']} ({m['time']} UTC): {m['msg']}")
-            del self.data["mailbox"][nick_low]
-            self.save_data()
+        messages = self.data["mailbox"].get(nick_low)
+        if not messages:
+            return
+        for m in messages:
+            if m.get("ts"):
+                when = format_ist(datetime.fromtimestamp(m["ts"], timezone.utc))
+            else:
+                when = f"{m.get('time', '')} UTC"
+            self.privmsg(target, f"✉️ {fx(nick, None, True)}, you have a new message!")
+            self.privmsg(target, f"👤 From: {fx(m['from'], PINK, True)}  🕒 {when}")
+            self.privmsg(target, f"💬 {m['msg']}")
+        del self.data["mailbox"][nick_low]
+        self.save_data()
 
+    def _handle_tell(self, sender_nick, reply_to, cmd_message):
+        args = cmd_message.split(maxsplit=2)
+        if len(args) < 3:
+            self.privmsg(reply_to, f"Use: {fx('!tell <nick> <message>', PINK)}")
+            return
+        recipient = args[1].lower()
+        pending = self.data["mailbox"].setdefault(recipient, [])
+        if len(pending) >= self.MAX_MAIL_PER_PERSON:
+            self.privmsg(reply_to, f"📭 {args[1]} already has {len(pending)} waiting messages, try again later")
+            return
+        pending.append({
+            "from": sender_nick,
+            "msg": args[2][:300],
+            "time": datetime.now(timezone.utc).strftime("%H:%M"),
+            "ts": time.time(),
+        })
+        self.save_data()
+        self.privmsg(reply_to, f"📨 Message saved for {fx(args[1], None, True)} - I'll deliver it the next time they are active")
+
+    # ---------------- !seen ----------------
+    @staticmethod
+    def _entry_time(entry):
+        return datetime.strptime(entry["time"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+
+    def _handle_seen(self, reply_to, asked_in, query_text):
+        query = query_text.lower()
+        in_netcafe = asked_in.lower() in self.ISOLATED_CHANNELS
+        if in_netcafe:
+            # #NetCafe stays separate: only what was said in #NetCafe is shown there
+            entry = self.data["chanlogs"].get(asked_in.lower(), {}).get(query)
+            entries = [entry] if entry else []
+        else:
+            entries = [users[query] for users in self.data["chanlogs"].values() if query in users]
+            if not entries and query in self.data["logs"]:
+                entries = [self.data["logs"][query]]          # older data saved before per-channel logs
+        entries.sort(key=lambda e: e["time"], reverse=True)
+
+        if not entries:
+            if in_netcafe:
+                self.privmsg(reply_to, f"🔍 I have no record of {fx(query_text, None, True)} in {asked_in}")
+            else:
+                self.privmsg(reply_to, f"🔍 I have no record of {fx(query_text, None, True)}")
+            return
+
+        now = datetime.now(timezone.utc)
+        first = entries[0]
+        when = self._entry_time(first)
+        ago = format_ago((now - when).total_seconds())
+        where = first.get("channel") or "an unknown channel"
+        self.privmsg(reply_to, f"👀 {fx(query_text, None, True)} was last seen {fx(ago, PINK, True)} ago")
+        self.privmsg(reply_to, f"📍 {fx(where, BLUE, True)} 🕒 {format_ist(when)}")
+        self.privmsg(reply_to, f"💬 \"{first['phrase'][:200]}\"")
+        extras = entries[1:4]
+        if extras:
+            self.privmsg(reply_to, "🌐 Also seen in:")
+            for entry in extras:
+                other_ago = format_ago((now - self._entry_time(entry)).total_seconds())
+                self.privmsg(
+                    reply_to,
+                    f"   • {fx(entry.get('channel', '?'), BLUE)} - {other_ago} ago: \"{entry['phrase'][:100]}\"",
+                )
+
+    # ---------------- IRC events ----------------
     def handle_message(self, line):
         parts = line.split(' ')
         if len(parts) < 2:
             return
+        self._maybe_prune()
 
         if parts[1] == "JOIN":
             sender_nick = parts[0].split('!')[0].lstrip(':')
             target_chan = parts[2].lstrip(':') if len(parts) > 2 else CHANNELS[0]
             if sender_nick != self.nickname:
-                self.check_mailbox(sender_nick, target_chan if target_chan.startswith("#") else CHANNELS[0])
+                if not self._is_silent(target_chan):
+                    self.check_mailbox(sender_nick, target_chan if target_chan.startswith("#") else CHANNELS[0])
                 self._note_presence(target_chan, sender_nick)
                 self.save_data()
 
@@ -1601,18 +1884,10 @@ class MrLogger(IRCBot):
             message = " ".join(parts[3:])
             if message.startswith(':'):
                 message = message[1:]
-
-            cmd_message = norm_cmd(message)    # '.' works like '!' (the logged text stays as typed)
-            if cmd_message.split()[:1] and cmd_message.split()[0].lower() == "!alluser":
-                self._handle_alluser(sender_nick, target, cmd_message)
+            silent = self._is_silent(target)
 
             if target.startswith("#"):
                 self._note_presence(target, sender_nick)
-
-            if sender_nick != self.nickname:
-                self.check_mailbox(sender_nick, target if target.startswith("#") else CHANNELS[0])
-
-            if target.startswith("#"):
                 entry = {
                     "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                     "phrase": message,
@@ -1622,44 +1897,24 @@ class MrLogger(IRCBot):
                 self.data["chanlogs"].setdefault(target.lower(), {})[sender_nick.lower()] = dict(entry)
                 self.save_data()
 
-            if cmd_message.startswith("!seen "):
-                args = cmd_message.split()
-                if len(args) > 1:
-                    query = args[1].lower()
-                    reply_to = target if target.startswith("#") else sender_nick
-                    in_netcafe = target.lower() == "#netcafe"
-                    if in_netcafe:
-                        # #NetCafe stays separate: only what was said in #NetCafe is shown there
-                        d = self.data["chanlogs"].get("#netcafe", {}).get(query)
-                    else:
-                        d = self.data["logs"].get(query)
-                    if d:
-                        logged_time = datetime.strptime(d['time'], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                        diff = (datetime.now(timezone.utc) - logged_time).total_seconds()
-                        where = f" in {d['channel']}" if d.get("channel") else ""
-                        self.privmsg(
-                            reply_to,
-                            f"I last saw {query} {format_ago(diff)} ago{where} "
-                            f"({format_ist(logged_time)}) saying: \"{d['phrase']}\"",
-                        )
-                    elif in_netcafe:
-                        self.privmsg(reply_to, f"I have no record of {query} in {target}")
-                    else:
-                        self.privmsg(reply_to, f"I have no record of {query}.")
+            if silent:
+                return        # #chatindian: logged quietly, nothing is ever sent there
 
-            if cmd_message.startswith("!tell "):
-                args = cmd_message.split(maxsplit=2)
-                if len(args) >= 3:
-                    recipient = args[1].lower()
-                    if recipient not in self.data["mailbox"]:
-                        self.data["mailbox"][recipient] = []
-                    self.data["mailbox"][recipient].append({
-                        "from": sender_nick,
-                        "msg": args[2],
-                        "time": datetime.now(timezone.utc).strftime("%H:%M"),
-                    })
-                    self.save_data()
-                    self.privmsg(target, f"I'll tell {args[1]} next time they are active.")
+            if sender_nick != self.nickname:
+                self.check_mailbox(sender_nick, target if target.startswith("#") else CHANNELS[0])
+
+            cmd_message = norm_cmd(message)    # '.' works like '!' (the logged text stays as typed)
+            words = cmd_message.split()
+            if not words:
+                return
+            reply_to = target if target.startswith("#") else sender_nick
+            command = words[0].lower()
+            if command == "!alluser":
+                self._handle_alluser(sender_nick, target, cmd_message)
+            elif command == "!seen" and len(words) > 1:
+                self._handle_seen(reply_to, target, words[1])
+            elif command == "!tell":
+                self._handle_tell(sender_nick, reply_to, cmd_message)
 
 
 # ============================================================
@@ -1862,8 +2117,8 @@ class MagicalFairy(IRCBot):
     # ---------------- formatting ----------------
     @staticmethod
     def _y(text):
-        """Bold + yellow (mIRC colour 08), reset afterwards."""
-        return f"\x02\x0308{text}\x0F"
+        """Plain bold text (no colour)."""
+        return f"\x02{text}\x02"
 
     def _say(self, room, lines):
         for line in lines:
@@ -2106,7 +2361,8 @@ class MagicalFairy(IRCBot):
         if not message:
             return
 
-        cmd = message.split()[0].lower()
+        words = message.split()
+        cmd = words[0].lower()
         room = self.rooms.get(target.lower())
 
         # Admin commands work in a game channel or in a private message to the bot.
@@ -2121,12 +2377,15 @@ class MagicalFairy(IRCBot):
 
         if cmd in ("!catch", "!grab"):
             self._handle_catch(sender, room)
-        elif cmd == "!top":
+        elif cmd == "!topstar":
             if self._cmd_ok(room, sender, cmd):
                 self._handle_top(room)
         elif cmd == "!mystars":
             if self._cmd_ok(room, sender, cmd):
                 self._handle_mystars(sender, room)
+        elif cmd == "!starstats":
+            if self._cmd_ok(room, sender, cmd):
+                self._handle_starstats(sender, room, words[1] if len(words) > 1 else sender)
 
     # ---------------- admin commands ----------------
     def _handle_admin(self, sender, reply_to, message, room_context):
@@ -2287,6 +2546,16 @@ class MagicalFairy(IRCBot):
         lines.append("🧚 Keep catching stars and climb the leaderboard!")
         self._say(room, lines)
 
+    def _handle_starstats(self, asker, room, nick):
+        """!starstats <username>: how many stars that person has in this channel."""
+        try:
+            stats = storage.get_user_star_stats(nick.lower(), channel=room.key)
+        except Exception as exc:
+            print(f"[{self.nickname}] Stats error: {exc}")
+            self._say(room, ["🧚 The star ledger is resting. Try again in a moment!"])
+            return
+        self._say(room, [f"🧚 {nick} has collected {stats['stars']} {FAIRY_STAR} in {room.name}"])
+
     def _handle_mystars(self, nick, room):
         try:
             stats = storage.get_user_star_stats(nick.lower(), channel=room.key)
@@ -2406,13 +2675,13 @@ def zug_superadmin_lines():
                                          "!functionalmodeoff", "!animson", "!animsoff"),
         b("📩 [MrLogger]") + " - " + _cmds("!seen <nick>", "!tell <nick> <msg>") + "   " + b("admin:") + " " + c("!alluser #channel"),
         b("▶️ [Youtube]") + " - " + c("!yt <search>"),
-        b("🧚 [Magical-Fairy]") + " (#global, #NetCafe) - " + _cmds("!catch", "!grab", "!top", "!mystars"),
+        b("🧚 [Magical-Fairy]") + " (#global, #NetCafe) - " + _cmds("!catch", "!grab", "!topstar", "!mystars", "!starstats <user>"),
         "   " + b("admin:") + " " + _cmds("!stargame on/off [#channel]", "!fminmin <min>", "!fmaxmin <min>", "!fcsec <sec>"),
         b("🧩 DrSudoku") + " (#Games, #global) - " + _cmds("!sudoku", "!easy", "!medium", "!hard", "!expert", "!master", "!extreme",
                                                           "!fill", "!su", "!spts", "!notation", "!faqsudoku", "!sgiveup"),
         "   " + b("admin:") + " " + _cmds("!setnotation <link>") + " and in PM " + _cmds("!call #channel", "!part #channel"),
         b("🛒 Zugzwang") + " (#NetCafe) - " + _cmds("!shop", "!shop<number>", "!bruno", "!coco", "!mimi", "!castle", "!crown",
-                                                  "!pookie", "!bike", "!setgreet", "!greetme", "!whoisrich", "!balance"),
+                                                  "!pookie", "!bike", "!setgreet", "!greetme", "!whoisrich", "!balance [user]"),
         "   " + b("admin:") + " " + _cmds("!grantdollar <user> <amount>", "!shop<number> <user>") + "   " + b("Starboy only:") + " " + c("!superadmincmd"),
     ]
 
@@ -2697,7 +2966,7 @@ class Zugzwang(IRCBot):
         elif cmd == "!whoisrich":
             self._cmd_whoisrich(reply_to)
         elif cmd in ("!balance", "!bal"):
-            self._cmd_balance(sender, reply_to)
+            self._cmd_balance(sender, reply_to, args)
         elif cmd == "!grantdollar" and is_admin:
             self._cmd_grant(sender, reply_to, args)
 
@@ -2773,8 +3042,8 @@ class Zugzwang(IRCBot):
             self._say(reply_to, f"Set your greeting first: {fx('!setgreet <your greeting>', PINK)}")
 
     def _cmd_whoisrich(self, reply_to):
-        rows = zugzwang_store.richest(10)
-        rows = [r for r in rows if not self._excluded(r["nick"])]
+        rows = zugzwang_store.richest(40)      # fetch extra, drop the bots, then keep exactly the top 10
+        rows = [r for r in rows if not self._excluded(r["nick"])][:10]
         if not rows:
             self._say(reply_to, "Nobody has any money yet.")
             return
@@ -2794,12 +3063,21 @@ class Zugzwang(IRCBot):
             self._say(reply_to, line)
         self._say(reply_to, f"🪙 {self._bold(rows[0]['nick'])} is the {fx('richest', YELLOW, True)}! 💰")
 
-    def _cmd_balance(self, sender, reply_to):
-        user = zugzwang_store.get_user(sender)
+    def _cmd_balance(self, sender, reply_to, args):
+        """!balance shows your own money, !balance <username> shows that person's."""
+        who = args[0] if args else sender
+        if self._excluded(who):
+            self._say(reply_to, fx(f"❌ {who} cannot use the shop.", RED, True))
+            return
+        user = zugzwang_store.get_user(who)
+        if user is None and who.lower() != sender.lower():
+            self._say(reply_to, f"🔍 I have no record of {self._bold(who)}")
+            return
         balance = user["balance"] if user else 0
-        owned = zugzwang_store.owned_items(sender)
+        shown = user["nick"] if user else who
+        owned = zugzwang_store.owned_items(who)
         amount_text = f"{balance:,}"
-        line = f"💰 {self._bold(sender)} has 💲{fx(amount_text, RED, True)}💸"
+        line = f"💰 {self._bold(shown)} has 💲{fx(amount_text, RED, True)}💸"
         if owned:
             names = ", ".join(f"{i['emoji']} {i['name']}" for i in ZUG_ITEMS.values() if i["key"] in owned)
             line += f" | Owns: {names}"
@@ -2900,7 +3178,8 @@ def start_bots():
 # Each gunicorn worker is a separate process/interpreter - more than one
 # worker would start duplicate copies of all the bots fighting over the
 # same nicknames on the same channels.
-start_bots()
+if os.environ.get("BOTS_AUTOSTART", "1") != "0":
+    start_bots()
 
 if __name__ == "__main__":
     # Direct run (no gunicorn): serve the Flask health-check endpoint
