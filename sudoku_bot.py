@@ -490,6 +490,7 @@ class SudokuBot:
         self.channels: dict[str, str] = {c.lower(): c for c in channel_names}   # lower -> display
         self.games: dict[str, Game] = {k: Game() for k in self.channels}
         self.call_requests: dict[str, str] = {}      # channel(lower) -> admin who asked
+        self.join_grace: dict[str, float] = {}       # channel(lower) -> ignore chat lines until (history replay)
         self.last_spts: dict[str, float] = {}
 
         self.outbound: queue.Queue[str] = queue.Queue()
@@ -538,6 +539,7 @@ class SudokuBot:
             self.port,
             "TLS" if self.use_ssl else "plain IRC",
         )
+        self.join_grace = {}
         raw_socket = socket.create_connection((self.host, self.port), timeout=20)
         if self.use_ssl:
             context = ssl.create_default_context()
@@ -646,6 +648,7 @@ class SudokuBot:
         join = re.match(r"^:([^! ]+)(?:![^ ]+)? JOIN :?([^ ]+)", line)
         if join:
             if join.group(1).lower() == self.nick.lower():
+                self.join_grace[join.group(2).lower()] = time.monotonic() + 6
                 requester = self.call_requests.pop(join.group(2).lower(), None)
                 if requester:
                     self.notice(requester, f"Joined {join.group(2)}")
@@ -660,6 +663,9 @@ class SudokuBot:
         if target.lower() == self.nick.lower():
             self._handle_pm(sender, message)
         else:
+            until = self.join_grace.get(target.lower())
+            if until is not None and time.monotonic() < until:
+                return          # the server replays recent chat right after we join: never run it again
             self._handle_message(sender, target, message)
 
     def _join_failed(self, channel: str) -> None:
